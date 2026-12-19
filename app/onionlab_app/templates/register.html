@@ -1,0 +1,9 @@
+<h1>Create account</h1>
+$error
+<form method="post" action="/register" autocomplete="off">
+<input type="hidden" name="csrf_token" value="$csrf_token">
+$fields
+$captcha
+$submit
+</form>
+<p class="muted">No e-mail address is collected. If you lose your password or key, the account cannot be recovered.</p>

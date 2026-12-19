@@ -1,0 +1,320 @@
+"""The dedicated onionlab tor instance: capabilities, torrc, identity, client auth.
+
+onionlab never touches the distribution's own tor service or /etc/tor. It
+runs its own instance (onionlab-tor) with its own user, data directory and
+control socket. Benefits: no clobbering of an existing tor setup, no port
+conflicts, and this instance can be locked down to *only* host the onion
+service — ``SocksPort 0`` means it never carries client traffic, so nothing
+else on the machine can build circuits through the service's guards.
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+
+from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, TOR_DATA_DIR,
+                     TOR_USER, Fatal, chown_tree, ensure_dir, gid, run, uid, which, write_file)
+
+MIN_TOR = (0, 4, 8)          # PoW defenses, vanguards-lite, current HS v3 code
+CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+X25519_B32_RE = re.compile(r"^[A-Z2-7]{51}[AQ]$")  # 32 bytes; low 4 pad bits zero
+
+
+def tor_binary() -> str:
+    path = which("tor")
+    if not path:
+        raise Fatal("tor binary not found after installation")
+    return path
+
+
+def tor_version(binary: str | None = None) -> tuple:
+    out = run([binary or tor_binary(), "--version"], check=False).stdout
+    match = re.search(r"Tor version (\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", out)
+    if not match:
+        return (0, 0, 0, 0)
+    return tuple(int(g or 0) for g in match.groups())
+
+
+def version_string(version: tuple) -> str:
+    return ".".join(str(v) for v in version)
+
+
+def openssl_version(binary: str | None = None) -> tuple:
+    """OpenSSL version tor is linked against (from ``tor --version``)."""
+    out = run([binary or tor_binary(), "--version"], check=False).stdout
+    match = re.search(r"OpenSSL (\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(g) for g in match.groups()) if match else ()
+
+
+def pq_link_tls(binary: str | None = None) -> bool:
+    """tor >= 0.4.8.17 negotiates hybrid X25519+ML-KEM-768 TLS with relays
+    that support it, when linked against OpenSSL >= 3.5."""
+    return tor_version(binary) >= (0, 4, 8, 17) and openssl_version(binary) >= (3, 5, 0)
+
+
+def has_pow(binary: str | None = None) -> bool:
+    out = run([binary or tor_binary(), "--list-modules"], check=False).stdout
+    return bool(re.search(r"^pow:\s*yes", out, re.M))
+
+
+def has_systemd_notify(binary: str | None = None) -> bool:
+    """tor supports Type=notify only when built against libsystemd."""
+    ldd = which("ldd")
+    if not ldd:
+        return False
+    out = run([ldd, binary or tor_binary()], check=False).stdout
+    return "libsystemd" in out
+
+
+def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
+                 log_target: str, extra_lines=()) -> str:
+    lines = [
+        "# Generated automatically. Do not edit: change the config and re-run install.sh.",
+        "# This instance only hosts the onion service; it carries no client traffic.",
+        "DataDirectory %s" % TOR_DATA_DIR,
+        "SocksPort 0",
+        "ControlPort unix:%s" % CONTROL_SOCKET,
+        "CookieAuthentication 1",
+        "CookieAuthFile %s" % COOKIE_PATH,
+        "Log notice %s" % log_target,
+        "SafeLogging 1",
+        "AvoidDiskWrites 1",
+        "",
+        "HiddenServiceDir %s" % HS_DIR,
+        # A Unix socket only tor may open: no TCP port for local users to reach.
+        "HiddenServicePort 80 unix:%s" % APP_SOCKET,
+        # Per-stream limits contain one abusive rendezvous circuit.
+        "HiddenServiceMaxStreams %d" % max_streams,
+        "HiddenServiceMaxStreamsCloseCircuit 1",
+        # Rate-limit INTRODUCE2 cells at the introduction points (DoS).
+        "HiddenServiceEnableIntroDoSDefense 1",
+    ]
+    if pow_enabled:
+        # Proof-of-work: under load, clients must solve a puzzle to be served
+        # first. Costs legitimate users a little CPU only while under attack.
+        lines.append("HiddenServicePoWDefensesEnabled 1")
+    if proxy_protocol:
+        # Tell the app which rendezvous circuit a connection belongs to (PROXY
+        # protocol v1), enabling per-circuit rate limits in the app.
+        lines.append("HiddenServiceExportCircuitID haproxy")
+    lines.extend(extra_lines)
+    return "\n".join(lines) + "\n"
+
+
+def verify_torrc(binary: str, torrc_path: str) -> None:
+    proc = run([binary, "--defaults-torrc", "/dev/null", "-f", torrc_path, "--verify-config"],
+               check=False, as_user=TOR_USER)
+    if proc.returncode != 0:
+        detail = "\n    ".join((proc.stdout + proc.stderr).strip().splitlines()[-8:])
+        raise Fatal("tor rejected the generated configuration:\n    " + detail)
+
+
+def onion_address() -> str | None:
+    try:
+        with open(os.path.join(HS_DIR, "hostname"), encoding="ascii") as fh:
+            addr = fh.read().strip()
+        return addr if re.match(r"^[a-z2-7]{56}\.onion$", addr) else None
+    except OSError:
+        return None
+
+
+def prepare_dirs() -> None:
+    """Pre-create the data and HS dirs so client authorization can be in place
+    *before* tor's first start: the service is then never published without
+    it, not even briefly."""
+    ensure_dir(TOR_DATA_DIR, 0o700, TOR_USER)
+    ensure_dir(HS_DIR, 0o700, TOR_USER)
+    ensure_dir(CLIENTS_DIR, 0o700, TOR_USER)
+    chown_tree(TOR_DATA_DIR, TOR_USER)   # data kept by a previous uninstall is root-owned
+
+
+# ------------------------------------------------------------ client auth
+
+_P = 2 ** 255 - 19
+# u-coordinates of the X25519 points of small order (and their p-offsets).
+LOW_ORDER_X25519 = {
+    0, 1, _P - 1,
+    325606250916557431795983626356110631294008115727848805560023387167927233504,
+    39382357235489614581723060781553021112529911719440698176882885853963445705823,
+}
+
+
+def normalize_client_key(text: str) -> str:
+    """Accept a bare base32 x25519 public key or a ``descriptor:x25519:KEY``
+    line; return the canonical upper-case key or raise Fatal."""
+    key = text.strip()
+    if key.startswith("descriptor:x25519:"):
+        key = key[len("descriptor:x25519:"):]
+    key = key.upper().rstrip("=")
+    if not X25519_B32_RE.match(key):
+        raise Fatal("invalid client-auth public key %r: expected 52 base32 characters "
+                    "(the x25519 *public* key)" % text.strip())
+    raw = base64.b32decode(key + "====")
+    if len(raw) != 32:
+        raise Fatal("invalid client-auth public key (does not decode to 32 bytes)")
+    # Low-order X25519 points give a predictable shared secret: refuse them.
+    point = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if point % (2 ** 255 - 19) in LOW_ORDER_X25519:
+        raise Fatal("invalid client-auth public key (a weak, low-order point)")
+    return key
+
+
+def list_clients() -> dict:
+    clients = {}
+    if not os.path.isdir(CLIENTS_DIR):
+        return clients
+    for name in sorted(os.listdir(CLIENTS_DIR)):
+        if not name.endswith(".auth"):
+            continue
+        try:
+            with open(os.path.join(CLIENTS_DIR, name), encoding="ascii") as fh:
+                clients[name[:-5]] = fh.read().strip().split(":")[-1]
+        except OSError:
+            continue
+    return clients
+
+
+def write_client(name: str, public_key: str) -> None:
+    if not CLIENT_NAME_RE.match(name):
+        raise Fatal("client name must be 1-32 characters of letters, digits, '-' or '_'")
+    key = normalize_client_key(public_key)
+    for other, existing in list_clients().items():
+        if existing == key and other != name:
+            raise Fatal("that key is already authorized as client %r" % other)
+    ensure_dir(CLIENTS_DIR, 0o700, TOR_USER)
+    write_file(os.path.join(CLIENTS_DIR, name + ".auth"), "descriptor:x25519:%s\n" % key,
+               0o600, TOR_USER, TOR_USER)
+
+
+def remove_client(name: str) -> None:
+    path = os.path.join(CLIENTS_DIR, name + ".auth")
+    if not os.path.isfile(path):
+        raise Fatal("no client named %r" % name)
+    os.unlink(path)
+
+
+# Kept with the identity (uninstall keeps both; --purge removes both).
+ACCESS_MODE_PATH = TOR_DATA_DIR + "/access-mode"
+
+
+def access_mode():
+    """'private' (client authorization required), 'public', or None when
+    the record is missing, unreadable or invalid (then nothing is
+    published: unknown never means public)."""
+    try:
+        with open(ACCESS_MODE_PATH, encoding="utf-8") as fh:
+            mode = fh.read().strip()
+    except OSError:
+        return None
+    return mode if mode in ("private", "public") else None
+
+
+def set_access_mode(mode: str) -> None:
+    write_file(ACCESS_MODE_PATH, mode + "\n", 0o640, "root", TOR_USER)
+
+
+def verify_clients_loadable(binary: str) -> None:
+    """Prove that tor accepts *every* authorized_clients file, as they are.
+
+    tor skips unreadable or malformed client files with only a warning and
+    keeps serving: it fails OPEN, publishing the service to anyone with the
+    address. So instead of trusting silence, start a throwaway tor with
+    DisableNetwork (no traffic) on the LIVE onion-service directory (same
+    files, owners, modes), as the service user, with info logging, and
+    require one "Loaded a client authorization key file" line per file. A
+    private service with no client files fails too.
+
+    Runs at install and client changes, and from the tor unit itself before
+    every start and reload (ExecStartPre/ExecReload), so the real tor never
+    loads a set of files this check has not accepted.
+    """
+    expected = sorted(n for n in os.listdir(CLIENTS_DIR) if n.endswith(".auth")) \
+        if os.path.isdir(CLIENTS_DIR) else []
+    mode = access_mode()
+    if mode is None:
+        raise Fatal("the service's access mode (%s) is missing or invalid; refusing to "
+                    "publish (re-run install.sh to set it)" % ACCESS_MODE_PATH)
+    if not expected:
+        if mode == "private":
+            raise Fatal("this onion service is private but has no client authorization files; "
+                        "refusing to publish it to everyone")
+        return
+    as_root = os.geteuid() == 0
+    # Inside tor's own state directory, not /tmp: with SELinux, tor runs as
+    # tor_t, which may write only its own labelled paths (tor_var_lib_t).
+    tmp = tempfile.mkdtemp(prefix="clientcheck-", dir=TOR_DATA_DIR)
+    try:
+        data = os.path.join(tmp, "data")
+        os.makedirs(data, 0o700)
+        if as_root:
+            for path in (tmp, data):
+                os.chown(path, uid(TOR_USER), gid(TOR_USER))
+        extra = {"user": TOR_USER, "group": gid(TOR_USER), "extra_groups": []} if as_root else {}
+        proc = subprocess.Popen(
+            [binary, "--defaults-torrc", "/dev/null", "--ignore-missing-torrc", "-f", "/nonexistent",
+             "--DataDirectory", data, "--SocksPort", "0", "--DisableNetwork", "1",
+             "--HiddenServiceDir", HS_DIR, "--HiddenServicePort", "80 127.0.0.1:9",
+             "--Log", "info stdout"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd="/", **extra)
+        loaded, problems = set(), []
+        watchdog = threading.Timer(30, proc.kill)   # never hang if tor goes quiet
+        watchdog.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                match = re.search(r"Loaded a client authorization key file (\S+?)\.?$", line.strip())
+                if match:
+                    loaded.add(match.group(1))
+                elif ("[warn]" in line or "[err]" in line) and \
+                        ("lient authorization" in line or "authorized_clients" in line):
+                    problems.append(line.strip())
+                if problems or loaded >= set(expected) or "[err]" in line:
+                    break
+        finally:
+            watchdog.cancel()
+            proc.kill()
+            proc.wait()
+        missing = sorted(set(expected) - loaded)
+        if problems or missing:
+            raise Fatal("tor would not load these client authorization files, which would leave "
+                        "the service open to anyone: %s\n    %s"
+                        % (", ".join(missing) or "?", "\n    ".join(problems[-5:])))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main_verify() -> None:
+    """Entry point for the tor unit's ExecStartPre/ExecReload (runs as the
+    tor user, inside the unit's sandbox): exit 1 stops the start/reload."""
+    import sys
+    try:
+        verify_clients_loadable(sys.argv[1])
+    except Fatal as exc:
+        sys.stderr.write("client authorization check failed: %s\n" % exc)
+        sys.exit(1)
+
+
+def generate_client_keypair() -> tuple:
+    """Return (public_b32, private_b32) using OpenSSL's X25519.
+
+    The private key is printed for the operator once and never stored on
+    the server: only the public half belongs here.
+    """
+    openssl = which("openssl")
+    if not openssl:
+        raise Fatal("openssl is required to generate client-auth keys")
+    pem = subprocess.run([openssl, "genpkey", "-algorithm", "x25519"],
+                         capture_output=True, check=True).stdout
+    priv_der = subprocess.run([openssl, "pkey", "-outform", "DER"], input=pem,
+                              capture_output=True, check=True).stdout
+    pub_der = subprocess.run([openssl, "pkey", "-pubout", "-outform", "DER"], input=pem,
+                             capture_output=True, check=True).stdout
+    private_raw, public_raw = priv_der[-32:], pub_der[-32:]
+    b32 = lambda raw: base64.b32encode(raw).decode().rstrip("=")  # noqa: E731
+    return b32(public_raw), b32(private_raw)

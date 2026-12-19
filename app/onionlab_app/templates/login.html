@@ -1,0 +1,9 @@
+<h1>Sign in</h1>
+$error
+<form method="post" action="/login">
+<input type="hidden" name="csrf_token" value="$csrf_token">
+$fields
+<p class="muted">$note</p>
+$captcha
+$submit
+</form>

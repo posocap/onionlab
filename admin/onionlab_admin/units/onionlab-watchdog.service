@@ -1,0 +1,19 @@
+[Unit]
+Description=onionlab: health check and self-healing (local checks only, no tor traffic)
+After=onionlab-tor.service onionlab-app.service
+
+[Service]
+LimitCORE=0
+Type=oneshot
+ExecStart=@PYTHON@ -I -B /usr/local/sbin/onionlab check --heal --quiet
+# Needs: control socket + cookie (root), systemctl (D-Bus), nft (netlink).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# /etc/onionlab: only to rewrite torrc (spare bridges) and the firewall file.
+ReadWritePaths=/var/lib/onionlab -/run/onionlab-log /etc/onionlab
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN
