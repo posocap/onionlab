@@ -20,6 +20,10 @@ It supports Debian/Ubuntu and Fedora/Rocky.
 
 > **Live demo** (open in Tor Browser): `http://ason6k2pfypgmc2eie7dcnher77ixbx5q5vivju36cwpn424r2fmgwqd.onion`
 
+![Demo site served by onionlab: P5, a personal philosophy site](docs/demo.png)
+
+*The live demo above: a personal site served by onionlab. Rendered from the page and assets fetched over Tor on Dec 19, 2026.*
+
 ## What you get
 
 - **A working onion service from one command.** A dedicated Tor v3 onion
