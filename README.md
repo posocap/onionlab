@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/hero.png" alt="onionlab" width="100%">
+</p>
+
 # onionlab
 
 **Turn a fresh Linux VPS into a hardened Tor onion service — in one command, downloading nothing on the server.**
@@ -31,6 +35,12 @@ to a port scan, and not to anyone inspecting the box.
 - **Real host hardening.** Key-only SSH, an inbound default-deny firewall with
   an egress allow-list, kernel and crash-dump hardening, volatile logs, no
   LLMNR/mDNS, and SELinux left enforcing (Tor runs confined in its own domain).
+
+## How it fits together
+
+<p align="center">
+  <img src="assets/architecture.png" alt="Tor talks to the web app over a Unix socket inside a hardened host" width="100%">
+</p>
 
 ## The default web app
 
