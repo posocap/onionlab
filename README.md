@@ -6,35 +6,43 @@
 
 **Turn a fresh Linux VPS into a hardened Tor onion service — in one command, downloading nothing on the server.**
 
-onionlab installs a dedicated Tor v3 onion service and a small web app behind
-it, then hardens the host, on Debian/Ubuntu and Fedora/Rocky. It is built for
-operators who need the service to be **anonymous, stealthy, and self-contained**:
-the server reveals nothing about what it runs — not to its hosting provider, not
-to a port scan, and not to anyone inspecting the box.
+onionlab is an installer and a small runtime. You answer a few questions in a
+wizard on your own computer, copy the result to a VPS, and run `sudo ./install.sh`.
+The server comes up as a **Tor v3 onion service** with a web site behind it
+(the built-in demo, a static site, or your own app), on a hardened host that
+reveals nothing about what it runs — not to its hosting provider, not to a port
+scan, and not to anyone inspecting the box. It supports Debian/Ubuntu and
+Fedora/Rocky.
 
 > **Live demo** (open in Tor Browser): `http://ason6k2pfypgmc2eie7dcnher77ixbx5q5vivju36cwpn424r2fmgwqd.onion`
 
-## Why it's different
+## What you get
 
-- **Nothing identifiable on the box.** Every system-level name is generated
-  per install — the service users, systemd units, firewall table, SELinux
-  module, install paths and the admin command all get a random, neutral name.
-  Two installs look nothing alike, and nothing on disk or in `ps`, `ss`,
-  `systemctl`, or the user list names this software.
-- **No downloads on the server.** Build a signed, offline package bundle on
+- **A working onion service from one command.** A dedicated Tor v3 onion
+  service plus the web app behind it, set up and started by `install.sh`, with
+  the onion address kept across updates (random, or one that starts with a word
+  you choose).
+- **Zero downloads on the server.** Build a signed, offline package bundle on
   *your own* computer (through Tor, mixed with decoy packages), copy it over,
-  and the server installs with **zero network fetches** — its provider never
-  sees it reach for Tor or a package mirror. Updates, when enabled, go through a
+  and the server installs with **no network fetches** — its provider never sees
+  it reach for Tor or a package mirror. Updates, when enabled, go through a
   short-lived Tor client too.
-- **The app is boxed in.** It listens only on a Unix socket that Tor opens;
-  it has no network access, no TCP port, and sends no server banner, version,
-  or clock. Responses carry a strict, scripts-off Content-Security-Policy, so
-  the default site works at Tor Browser's "Safest" level.
-- **Stealthy transport.** PoW DoS defense, per-circuit rate limiting, and
-  bridges with automatic failover (so the provider doesn't even see Tor).
+- **Your site, not just the demo.** Serve the built-in site, your own **static
+  site**, your own **WSGI app**, or any **local backend** (PHP, Node, anything)
+  behind onionlab, with your own captcha and accounts modules if you want them.
+- **A boxed-in app.** It listens only on a Unix socket that Tor opens; it has no
+  network access, no TCP port, and sends no server banner, version, or clock.
+  Responses carry a strict, scripts-off Content-Security-Policy, so the default
+  site works at Tor Browser's "Safest" level.
+- **Tor hardened against abuse and blocking.** Proof-of-work DoS defense,
+  per-circuit rate limiting, and bridges with automatic failover (so the
+  provider doesn't even see Tor).
 - **Real host hardening.** Key-only SSH, an inbound default-deny firewall with
   an egress allow-list, kernel and crash-dump hardening, volatile logs, no
   LLMNR/mDNS, and SELinux left enforcing (Tor runs confined in its own domain).
+- **Nothing on the box names the software.** System-level names (service users,
+  systemd units, firewall table, install paths, the admin command) are generated
+  per install, so two installs look nothing alike.
 
 ## How it fits together
 
@@ -49,7 +57,8 @@ A small, dependency-free site with captcha-protected sign-up and sign-in:
 - A **no-JavaScript captcha** (click the open shape) whose look *and* markup are
   randomized per install, so it can't be fingerprinted back to this software.
 - Sign-in by **password, public key (OpenPGP or SSH), both, or either**, with
-  no e-mail and no personal data stored.
+  no e-mail and no personal data stored (usernames can be chosen, suggested, or
+  assigned at random).
 - Or serve your **own static site** or **your own WSGI app** instead — the demo
   is just the default.
 
