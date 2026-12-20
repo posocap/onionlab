@@ -16,7 +16,8 @@ import time
 from . import __version__, bridges, hardening, host, identity, offline, tor
 from .common import (SLUG, INSTANCE_MARKER, APP_CONFIG_PATH, HS_DIR, APP_SOCKET, WEB_GROUP, UPDATE_DIR, UPDATE_USER, APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
-                     UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, Distro, Fatal,
+                     UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, OPENRC_TOR, OPENRC_APP,
+                     OPENRC_FIREWALL, Distro, Fatal,
                      Output, Services, chown_tree, ensure_dir, in_container, info, load_state, ok, run, save_state, warn,
                      selinux_enabled, which, write_file, user_exists)
 from .packages import Packages
@@ -593,15 +594,10 @@ def install(args) -> int:
     settings = Settings.load(config_path if os.path.exists(config_path) or args.config else None)
     _apply_cli_overrides(settings, args)
     settings.validate()
-    if os.path.isfile(config_path):
-        settings.persist(config_path)
-
-    ensure_dir(LOG_DIR, 0o700)
-    ensure_dir(STATE_DIR, 0o700)
+    # Read only: nothing on disk changes until preflight has passed and the
+    # admin has confirmed (a refused run must leave the box as it was, and
+    # must not switch off the watchdog of a working install).
     state = load_state()   # may hold provenance kept by a previous uninstall
-    state.setdefault("first_installed", time.strftime("%Y-%m-%d"))
-    state["install_complete"] = False  # watchdog stays passive until we finish
-    save_state(state)
 
     info("onionlab %s on %s (%s, %s)" % (__version__, distro.pretty, distro.family or "?",
                                          services.kind))
@@ -630,6 +626,14 @@ def install(args) -> int:
         _stop_system_tor(services, state)
         save_state(state)
     confirm(summary_lines(settings, services), args.yes)
+
+    if os.path.isfile(config_path):
+        settings.persist(config_path)
+    ensure_dir(LOG_DIR, 0o700)
+    ensure_dir(STATE_DIR, 0o700)
+    state.setdefault("first_installed", time.strftime("%Y-%m-%d"))
+    state["install_complete"] = False  # watchdog stays passive until we finish
+    save_state(state)
 
     # ---- packages
     bundle = offline.stage(repo, distro)
@@ -715,7 +719,7 @@ def install(args) -> int:
     _install_files(repo, settings)
     ensure_dir(APP_DATA_DIR, 0o700, APP_USER)
     chown_tree(APP_DATA_DIR, APP_USER)   # data kept by a previous uninstall is root-owned
-    check = run([sys.executable, "-I", "-B", os.path.join(LIB_DIR, "onionlab-app"),
+    check = run([sys.executable, "-I", "-B", os.path.join(LIB_DIR, APP_LAUNCHER),
                  "--config", APP_CONFIG_PATH, "--site-dir", os.path.join(LIB_DIR, "site"),
                  "--state-dir", APP_DATA_DIR, "--check"], check=False, as_user=APP_USER,
                 as_group=WEB_GROUP)
@@ -737,7 +741,7 @@ def install(args) -> int:
     host.selinux_relabel()          # directories created just now get their labels
     identity_changed = False
     if new_identity and new_identity["address"] != tor.onion_address():
-        services.stop(UNIT_TOR if services.kind == "systemd" else "onionlab-tor")
+        services.stop(UNIT_TOR if services.kind == "systemd" else OPENRC_TOR)
         backup = identity.backup_current()
         identity.install_identity(new_identity)
         identity_changed = True
@@ -768,7 +772,7 @@ def install(args) -> int:
 
     # ---- firewall at boot (its rules are already active since the start)
     if state.get("firewall") == "applied":
-        services.enable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
+        services.enable(UNIT_FIREWALL if services.kind == "systemd" else OPENRC_FIREWALL)
 
     # ---- refuse a weaker platform unless told otherwise (before publishing)
     weaker = []
@@ -777,6 +781,9 @@ def install(args) -> int:
                       % ", ".join(state["sandbox_relaxed"]))
     if services.kind != "systemd":
         weaker.append("no systemd: services run without systemd's sandboxing")
+    if state.get("ssh_daemon_unverified"):
+        weaker.append("the running sshd could not be asked which logins it offers (no ssh "
+                      "client); install openssh-client(s) to prove key-only SSH")
     if state.get("volatile_logs") == "unverified":
         weaker.append("system logs could not be switched to memory-only here")
     if state.get("firewall") != "applied":
@@ -790,7 +797,7 @@ def install(args) -> int:
         warn("weaker protection (accepted with --allow-weaker): " + reason)
 
     # ---- start tor and wait until the descriptor is actually published
-    tor_unit = UNIT_TOR if services.kind == "systemd" else "onionlab-tor"
+    tor_unit = UNIT_TOR if services.kind == "systemd" else OPENRC_TOR
     services.enable(tor_unit)
     restart = torrc_changed or units_changed or generated is not None or bool(args.client_auth) \
         or identity_changed or not services.is_active(tor_unit)
@@ -830,7 +837,7 @@ def install(args) -> int:
     ok("onion service published: %s" % address)
 
     # ---- app (only when onionlab's own app is the backend)
-    app_unit = UNIT_APP if services.kind == "systemd" else "onionlab-app"
+    app_unit = UNIT_APP if services.kind == "systemd" else OPENRC_APP
     if settings.backend != "builtin":
         services.disable(app_unit, now=True)
         ok("tor forwards the onion to your own backend (%s); onionlab's web app is not run"
@@ -968,7 +975,7 @@ def _disable_direct_updaters(services: Services, state: dict) -> None:
 
 def _disable_firewall(services: Services, state: dict) -> None:
     if state.get("firewall") == "applied":
-        services.disable(UNIT_FIREWALL if services.kind == "systemd" else "onionlab-firewall")
+        services.disable(UNIT_FIREWALL if services.kind == "systemd" else OPENRC_FIREWALL)
         host.remove_firewall()
         state["firewall"] = "disabled"
 

@@ -23,7 +23,7 @@ import tempfile
 import socket
 import struct
 
-from .common import (SLUG, APP_RUN_DIR, APP_USER, UPDATE_DIR, NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
+from .common import (SLUG, APP_RUN_DIR, APP_USER, TOR_USER, UPDATE_USER, UPDATE_DIR, NFT_PATH, SSHD_DROPIN, TOR_DATA_DIR, TOR_RUN_DIR, TORRC_PATH, Fatal, Services, in_container, info, ok, restorecon, run,
                      selinux_enabled, warn, which, write_file)
 
 # ======================================================================= sockets
@@ -133,9 +133,10 @@ def tcp_sockets(states=(TCP_LISTEN,)):
                     if cols[3] not in states:
                         continue
                     ip, port = _decode_addr(cols[1])
+                    rip, rport = _decode_addr(cols[2])
                     pid, comm, exe, uid = owners.get(cols[9], (None, "?", "", None))
                     yield {"ip": ip, "port": port, "state": cols[3], "comm": comm, "pid": pid,
-                           "exe": exe, "uid": uid}
+                           "exe": exe, "uid": uid, "rip": rip, "rport": rport}
         except OSError:
             continue
 
@@ -223,6 +224,11 @@ def ssh_ports() -> set:
         if is_sshd(sock) and is_public(sock["ip"]):
             ports.add(sock["port"])
     for sock in public_listeners():   # socket-activated sshd (Ubuntu's ssh.socket)
+        # Only PID 1's sockets: there "comm" is the activated unit's name,
+        # which only root can define. Any other process picks its own comm,
+        # so a local user could name a listener "sshd" to get a port opened.
+        if sock["pid"] != 1:
+            continue
         if sock["comm"] in ("ssh", "sshd") or sock["comm"].startswith(("ssh@", "sshd@")):
             ports.add(sock["port"])
     conn = _ssh_connection()
@@ -595,6 +601,9 @@ def harden_sshd(services: Services, state: dict) -> None:
         raise Fatal("could not ask the running sshd which login methods it offers; key-only "
                     "SSH is not proven (is sshd listening?)")
     if offered is None:
+        # Not proven against the running daemon: counted as a weaker setup
+        # (install.py refuses to publish without --allow-weaker).
+        state["ssh_daemon_unverified"] = True
         warn("no ssh client here to ask the running sshd; its configuration was verified "
              "instead (install openssh-client to check the daemon itself)")
     elif offered != {"publickey"}:
@@ -616,10 +625,23 @@ def _ssh_connection():
     except ValueError:
         return None
     port = int(conn[3])
+    client = _plain_ip(conn[0])
     for sock in tcp_sockets((TCP_ESTABLISHED,)):
-        if sock["port"] == port and is_sshd(sock):
+        if sock["port"] == port and is_sshd(sock) and _plain_ip(sock.get("rip")) == client:
             return conn[0], port
     return None
+
+
+def _plain_ip(value):
+    """An address as an ip_address, with IPv4-mapped IPv6 reduced to IPv4."""
+    if value is None:
+        return None
+    try:
+        ip = value if not isinstance(value, str) else ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped or ip
 
 
 def running_sshd_methods(user: str):
@@ -711,7 +733,7 @@ def other_tor_processes() -> list:
     """Running tor processes that are not onionlab's own (by executable and
     owner, not name): (pid, user, cmdline)."""
     ours = set()
-    for name in ("onionlab-tor", "onionlab-upd"):
+    for name in (TOR_USER, UPDATE_USER):
         try:
             ours.add(pwd.getpwnam(name).pw_uid)
         except KeyError:
@@ -817,11 +839,14 @@ def render_firewall(ssh: set, allowed: list) -> str:
     egress = sorted({0} | {u for u in (_uid(n) for n in EGRESS_USERS) if u is not None})
     rules += ["  chain output {",
               "    type filter hook output priority filter - 5; policy accept;",
-              "    oifname \"lo\" accept"]
+              ]
     if app_uid is not None:
-        # The app talks to tor over a Unix socket: not even loopback IP.
+        # The app talks to tor over a Unix socket: not even loopback IP. This
+        # must come before the loopback accept, or the app could reach local
+        # resolvers and proxies (and through them, the clearnet).
         rules.append("    meta skuid %d reject" % app_uid)
-    rules += ["    meta skuid != { %s } reject" % ", ".join(map(str, egress)),
+    rules += ["    oifname \"lo\" accept",
+              "    meta skuid != { %s } reject" % ", ".join(map(str, egress)),
               "  }",
               # Not a router: nothing is forwarded.
               "  chain forward {",
@@ -831,7 +856,7 @@ def render_firewall(ssh: set, allowed: list) -> str:
     return "\n".join(rules)
 
 
-EGRESS_USERS = ("onionlab-tor", "onionlab-upd", "_apt", "chrony", "_chrony", "ntp", "ntpsec",
+EGRESS_USERS = (TOR_USER, UPDATE_USER, "_apt", "chrony", "_chrony", "ntp", "ntpsec",
                 "systemd-timesync", "systemd-network", "systemd-resolve", "dhcpcd")
 
 

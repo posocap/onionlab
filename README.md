@@ -49,9 +49,11 @@ It supports Debian/Ubuntu and Fedora/Rocky.
 - **Real host hardening.** Key-only SSH, an inbound default-deny firewall with
   an egress allow-list, kernel and crash-dump hardening, volatile logs, no
   LLMNR/mDNS, and SELinux left enforcing (Tor runs confined in its own domain).
-- **Nothing on the box names the software.** System-level names (service users,
-  systemd units, firewall table, install paths, the admin command) are generated
-  per install, so two installs look nothing alike.
+- **Random system-level names.** Service users, systemd units, the firewall
+  table, install paths and the admin command are generated per install, so two
+  installs look nothing alike from the outside. (Inside the install folder the
+  program's own Python packages keep their names, `onionlab_admin` and
+  `onionlab_app`, so someone with root on the box can still tell what it is.)
 
 ## How it fits together
 

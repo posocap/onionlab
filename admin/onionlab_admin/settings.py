@@ -95,7 +95,11 @@ class Settings:
                 raise Fatal("[tor] bridges = manual needs [tor] bridge_lines")
             for line in self.bridge_lines:
                 if parse_line(line) is None:
-                    raise Fatal("[tor] invalid bridge line (obfs4/webtunnel only): %s" % line[:80])
+                    # Name only the transport: the rest of a line (address,
+                    # cert, URL) is a secret and would end up in logs.
+                    kind = (line.split() or ["?"])[0][:20]
+                    raise Fatal("[tor] bridge line #%d (%s) is not a valid obfs4/webtunnel line"
+                                % (self.bridge_lines.index(line) + 1, kind))
         for spec in self.allow_ports_raw:
             parse_port_spec(spec)
 

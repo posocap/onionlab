@@ -330,8 +330,8 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     chosen = pool[:rng.randint(10, 24)] if decoys else []
 
     print("target %s (%s), image %s" % (target, arch, image))
-    print("downloads via %s" % (proxy or "DIRECT (no local Tor found: your network sees the "
-                                "package names; run Tor or pass --proxy)"))
+    print("downloads via %s" % (proxy or "DIRECT (--direct: your network sees the package "
+                                "names)"))
     work = tempfile.mkdtemp(prefix="bundle-")   # 0700: spare bridges, unsigned files
     script = DEB_SCRIPT if family == "deb" else RPM_SCRIPT
     digest = pull(eng, image, proxy)
@@ -419,6 +419,11 @@ def main(argv=None) -> int:
                          "authorized_keys (default: ~/.ssh/id_ed25519, id_ecdsa or id_rsa)")
     args = ap.parse_args(argv)
     proxy = "" if args.direct else (args.proxy if args.proxy is not None else local_tor_proxy())
+    if not proxy and not args.direct:
+        # Downloading Tor and its packages straight from this network shows
+        # anyone watching it what is being built. Only on explicit request.
+        die("no local Tor found on 127.0.0.1:9050 or :9150; start Tor (Tor Browser is "
+            "enough) or pass --proxy, or --direct to download without Tor")
     if args.proxy and not args.proxy.startswith("socks5h://"):
         die("--proxy must be socks5h://HOST:PORT (DNS through the proxy)")
     return build(args.target, args.arch, proxy, not args.no_decoys, not args.no_tor_repo,

@@ -11,8 +11,8 @@ import re
 import sys
 import time
 
-from . import bridges, host, identity, offline, tor
-from .common import (SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from . import bridges, host, identity, offline, tor, torclient
+from .common import (SLUG, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
                      TOR_RUN_DIR, TORRC_PATH, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
@@ -147,8 +147,12 @@ def status(args) -> int:
 
     # host
     if state.get("firewall") == "applied":
-        (r.ok if host.firewall_loaded() else r.fail)(
-            "firewall table " + ("loaded" if host.firewall_loaded() else "MISSING"))
+        if host.firewall_intact(state):
+            r.ok("firewall loaded, rules unchanged since install")
+        elif host.firewall_loaded():
+            r.fail("firewall table present but its rules differ from what was installed")
+        else:
+            r.fail("firewall table MISSING")
     elif settings.host("firewall"):
         r.warn("firewall requested but %s" % state.get("firewall", "not applied"))
     if state.get("sandbox_relaxed"):
@@ -641,11 +645,11 @@ def uninstall(args) -> int:
     # services: stop the periodic jobs first (and any run in progress: an
     # update transaction or watchdog repair must not race the removal).
     if services.kind == "systemd":
-        for unit in (TIMER_WATCHDOG, TIMER_UPDATE, "onionlab-update.service",
-                     "onionlab-watchdog.service", "onionlab-update-tor.service",
+        for unit in (TIMER_WATCHDOG, TIMER_UPDATE, UNIT_UPDATE,
+                     UNIT_WATCHDOG, torclient.UNIT + ".service",
                      UNIT_APP, UNIT_TOR, UNIT_FIREWALL):
             services.disable(unit, now=True)
-        run(["systemctl", "stop", "onionlab-update-tor.service"], check=False)
+        run(["systemctl", "stop", torclient.UNIT + ".service"], check=False)
         for unit in SYSTEMD_UNITS:
             remove_path("/etc/systemd/system/" + unit)
             # Drop-in directories (container compatibility) go with the unit.
@@ -740,7 +744,7 @@ def uninstall(args) -> int:
             run(["deluser", name], check=False)
             run(["delgroup", name], check=False)
     if state.get("web_group_created"):
-        run(["groupdel", "onionlab-web"] if which("groupdel") else ["delgroup", "onionlab-web"],
+        run(["groupdel", WEB_GROUP] if which("groupdel") else ["delgroup", WEB_GROUP],
             check=False)
 
     # packages
@@ -783,9 +787,9 @@ def uninstall(args) -> int:
     if services.kind == "systemd":
         left += [u for u in SYSTEMD_UNITS if os.path.lexists("/etc/systemd/system/" + u)]
     if host.firewall_loaded():
-        left.append("firewall table inet onionlab")
+        left.append("firewall table inet " + SLUG)
     if host.nft_binary() and run([host.nft_binary(), "list", "table", "inet",
-                                  "onionlab_update_guard"], check=False).returncode == 0:
+                                  torclient.GUARD_TABLE], check=False).returncode == 0:
         left.append("update guard table")
     for name in state.get("users_created", []):
         try:

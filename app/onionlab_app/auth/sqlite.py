@@ -85,7 +85,11 @@ class SQLiteAuth:
         self.path = options.get("database") or os.path.join(state_dir, "accounts.db")
         self.idle_timeout = int(options.get("session_idle_seconds", 2 * 3600))
         self.max_age = int(options.get("session_max_seconds", 24 * 3600))
-        self._hash_slots = threading.BoundedSemaphore(int(options.get("max_concurrent_hashes", 2)))
+        hashes = int(options.get("max_concurrent_hashes", 2))
+        if hashes < 1:
+            # 0 would make every sign-in wait forever on the semaphore.
+            raise ValueError("[auth] max_concurrent_hashes must be at least 1")
+        self._hash_slots = threading.BoundedSemaphore(hashes)
         self.max_accounts = int(options.get("max_accounts", 100000))
         # Per-username failed-login throttle (in memory; applies to unknown
         # names exactly like real ones, so it reveals nothing).

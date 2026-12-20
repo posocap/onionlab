@@ -89,6 +89,7 @@ TIMER_UPDATE = SLUG + "-update.timer"
 SYSTEMD_UNITS = (UNIT_TOR, UNIT_APP, UNIT_FIREWALL, UNIT_WATCHDOG, TIMER_WATCHDOG,
                  UNIT_UPDATE, TIMER_UPDATE)
 OPENRC_SERVICES = (SLUG + "-tor", SLUG + "-app", SLUG + "-firewall")
+OPENRC_TOR, OPENRC_APP, OPENRC_FIREWALL = OPENRC_SERVICES
 OPENRC_PERIODIC = {"/etc/periodic/15min/" + SLUG + "-watchdog": "check --heal --quiet",
                    "/etc/periodic/daily/" + SLUG + "-update": "update --auto --quiet"}
 
@@ -345,11 +346,20 @@ def selinux_enabled() -> bool:
 
 # ---------------------------------------------------------------- state
 def load_state() -> dict:
+    """The admin state, or {} when there is none yet. A state file that exists
+    but cannot be read is an error: acting on an empty state would make
+    install, the watchdog and uninstall forget what they set up."""
     try:
         with open(STATE_PATH, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+            data = json.load(fh)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise Fatal("%s is unreadable or corrupt (%s); fix or move it aside, then re-run"
+                    % (STATE_PATH, exc.__class__.__name__))
+    if not isinstance(data, dict):
+        raise Fatal("%s does not hold a settings object; fix or move it aside" % STATE_PATH)
+    return data
 
 
 def save_state(state: dict) -> None:
