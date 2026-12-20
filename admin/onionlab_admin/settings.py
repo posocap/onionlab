@@ -9,7 +9,9 @@ import re
 import tempfile
 import os
 
-from .common import Fatal
+import re
+
+from .common import APP_SOCKET, Fatal
 
 DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
@@ -67,6 +69,7 @@ class Settings:
                     "allow_relay_host"):
             self._bool("host", key)
         self._bool("app", "proxy_protocol")
+        self.backend_target
         if self.parser.has_option("host", "ssh_hardening") and \
                 self.parser.get("host", "ssh_hardening").strip().lower() != "yes":
             raise Fatal("[host] ssh_hardening is no longer a choice: onionlab always enforces "
@@ -100,6 +103,32 @@ class Settings:
     @property
     def app_port(self) -> int:
         return self._int("app", "port", 1024, 65535)
+
+    @property
+    def backend(self) -> str:
+        """What tor forwards the onion's port 80 to: "builtin" (onionlab's own
+        web app) or the operator's own server."""
+        return self.parser.get("app", "backend", fallback="builtin").strip() or "builtin"
+
+    @property
+    def backend_target(self) -> str:
+        """The torrc HiddenServicePort target, validated."""
+        value = self.backend
+        if value == "builtin":
+            return "unix:" + APP_SOCKET
+        if value.startswith("unix:"):
+            path = value[len("unix:"):]
+            if not path.startswith("/") or ".." in path.split("/"):
+                raise Fatal("[app] backend: %r is not an absolute socket path" % path)
+            return value
+        if re.match(r"^(127\.0\.0\.1|\[::1\]):([0-9]{1,5})$", value):
+            port = int(value.rsplit(":", 1)[1])
+            if not 1 <= port <= 65535:
+                raise Fatal("[app] backend: port out of range in %r" % value)
+            return value
+        raise Fatal("[app] backend must be 'builtin', 'unix:/absolute/path.sock', or a "
+                    "loopback address like 127.0.0.1:8080 (got %r). A backend on any other "
+                    "address would be reachable off this machine." % value)
 
     @property
     def proxy_protocol(self) -> bool:

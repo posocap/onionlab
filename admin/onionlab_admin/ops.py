@@ -77,7 +77,12 @@ def status(args) -> int:
         print("onionlab %s status" % state.get("version"))
 
     # services
-    for unit, what in ((UNIT_TOR, "tor instance"), (UNIT_APP, "web app")):
+    units = [(UNIT_TOR, "tor instance")]
+    if settings.backend == "builtin":
+        units.append((UNIT_APP, "web app"))
+    else:
+        r.ok("tor forwards the onion to your own backend (%s)" % settings.backend)
+    for unit, what in units:
         name = _unit(services, unit)
         (r.ok if services.is_active(name) else r.fail)("%s (%s) %s" % (
             what, name, "running" if services.is_active(name) else "NOT running"))
@@ -129,8 +134,9 @@ def status(args) -> int:
                                         if clients else "off (anyone with the address can connect)"))
 
     # app
-    (r.ok if app_check(settings.proxy_protocol) else r.fail)(
-        "web app answers on its Unix socket")
+    if settings.backend == "builtin":
+        (r.ok if app_check(settings.proxy_protocol) else r.fail)(
+            "web app answers on its Unix socket")
     if services.kind == "systemd":
         if host.egress_block_enforced(sys.executable):
             r.ok("app sandbox blocks all non-loopback network access")
@@ -297,6 +303,8 @@ def _check_services(args, services, settings, state, wd, now, problems, tor_unit
                 restart_tor("control socket unreachable")
 
     # app
+    if settings.backend != "builtin":
+        return                      # the operator runs (and watches) their own backend
     if not services.is_active(app_unit) or not app_check(settings.proxy_protocol):
         problems.append("web app not answering")
         if args.heal:

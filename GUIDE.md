@@ -99,6 +99,34 @@ python3 wizard.py preview    # look at the result
 | `static` | plain web pages: put your `.html`, `.css` and images in `site/static/` |
 | `my_site:create_app` | your own Python web app (WSGI) in `site/my_site.py`; the wizard creates a starter file |
 
+### Putting your own server behind onionlab (PHP, Node, anything)
+
+onionlab's own web app is Python, but **the onion does not have to be**. Set
+`[app] backend` and tor forwards the onion straight to a server you already
+run — nginx + PHP-FPM for a Laravel application, Node, Django, whatever:
+
+```ini
+[app]
+backend = unix:/run/php-fpm/web.sock     ; your server's Unix socket
+; or
+backend = 127.0.0.1:8080                 ; your server's loopback port
+```
+
+onionlab then does **not** start its own web app. You still get everything
+else: the dedicated tor instance, the onion address and client authorization,
+PoW and bridges, the default-deny firewall, key-only SSH, kernel and log
+hardening, the watchdog and the Tor-only updates.
+
+Only loopback addresses and absolute socket paths are accepted — a backend on
+any other address would be reachable from outside the machine, which would
+defeat the point.
+
+**One honest caveat:** onionlab's sandbox (no network, no filesystem, strict
+CSP, no server banner) applies to *its* app. Your server is yours to confine —
+bind it to loopback or a Unix socket only, keep it from making its own outbound
+connections, and strip version banners, or it can undo the anonymity the rest
+of the system provides.
+
 ### Captcha
 
 `[captcha] provider =`:

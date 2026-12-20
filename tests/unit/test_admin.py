@@ -901,5 +901,46 @@ print("clean: slug=%s, no onionlab leak in any artifact" % c.SLUG)
 
 
 
+class BackendTargetTests(unittest.TestCase):
+    """[app] backend: tor may forward the onion to the operator's own server."""
+
+    def _settings(self, value):
+        import tempfile as tf
+        d = tf.mkdtemp()
+        path = os.path.join(d, "onionlab.ini")
+        base = open(os.path.join(ROOT, "config", "onionlab.ini")).read()
+        import re as _re
+        base = _re.sub(r"(?m)^backend = .*$", "backend = %s" % value, base)
+        write(path, base)
+        return settings.Settings.load(path)
+
+    def test_builtin_default_is_the_app_socket(self):
+        st = self._settings("builtin")
+        self.assertEqual(st.backend, "builtin")
+        self.assertTrue(st.backend_target.startswith("unix:/run/"))
+        self.assertTrue(st.backend_target.endswith("/http.sock"))
+
+    def test_operator_backends_accepted(self):
+        for value in ("unix:/run/php-fpm/web.sock", "127.0.0.1:8080", "[::1]:9000"):
+            st = self._settings(value)
+            self.assertEqual(st.backend_target, value, value)
+
+    def test_unsafe_or_malformed_backends_refused(self):
+        # A non-loopback address would expose the backend beyond this machine.
+        for value in ("0.0.0.0:8080", "10.0.0.5:80", "example.com:80", "unix:relative.sock",
+                      "unix:/run/../etc/x.sock", "8080", "http://127.0.0.1:8080"):
+            with self.assertRaises(Fatal, msg=value):
+                self._settings(value).backend_target
+
+    def test_torrc_forwards_to_the_backend(self):
+        line = "HiddenServicePort 80 127.0.0.1:8080"
+        out = tor.render_torrc(False, False, 32, "stdout", backend="127.0.0.1:8080")
+        self.assertIn(line, out)
+        self.assertNotIn("HiddenServicePort 80 unix:", out)
+        # default still points at onionlab's own socket
+        self.assertIn("HiddenServicePort 80 unix:", tor.render_torrc(False, False, 32, "stdout"))
+
+
+
 if __name__ == "__main__":
     unittest.main()

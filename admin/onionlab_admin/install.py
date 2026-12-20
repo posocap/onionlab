@@ -374,7 +374,8 @@ def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: st
     torrc = tor.render_torrc(settings.proxy_protocol, pow_enabled,
                              settings.max_streams,
                              "stdout" if services.kind == "systemd" else "syslog",
-                             bridges.torrc_lines(bridge_lines))
+                             bridges.torrc_lines(bridge_lines),
+                             backend=settings.backend_target)
     changed = write_file(TORRC_PATH, torrc, 0o640, "root", TOR_USER)
     tor.verify_torrc(tor_bin, TORRC_PATH)
     return changed
@@ -828,18 +829,25 @@ def install(args) -> int:
             restart = True
     ok("onion service published: %s" % address)
 
-    # ---- app
+    # ---- app (only when onionlab's own app is the backend)
     app_unit = UNIT_APP if services.kind == "systemd" else "onionlab-app"
-    services.enable(app_unit)
-    services.restart(app_unit)
-    for _ in range(30):
-        if app_check(settings.proxy_protocol):
-            break
-        time.sleep(1)
+    if settings.backend != "builtin":
+        services.disable(app_unit, now=True)
+        ok("tor forwards the onion to your own backend (%s); onionlab's web app is not run"
+           % settings.backend)
+        warn("that backend is yours to confine: onionlab's network and filesystem limits "
+             "apply to its own app, not to your server")
     else:
-        journal = services.journal(app_unit, 15)
-        raise Fatal("the web app did not answer on its socket\n%s" % journal)
-    ok("web app answering on its Unix socket (reachable only by tor)")
+        services.enable(app_unit)
+        services.restart(app_unit)
+        for _ in range(30):
+            if app_check(settings.proxy_protocol):
+                break
+            time.sleep(1)
+        else:
+            journal = services.journal(app_unit, 15)
+            raise Fatal("the web app did not answer on its socket\n%s" % journal)
+        ok("web app answering on its Unix socket (reachable only by tor)")
 
     # ---- periodic jobs, SSH
     if services.kind == "systemd":

@@ -73,7 +73,7 @@ def has_systemd_notify(binary: str | None = None) -> bool:
 
 
 def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
-                 log_target: str, extra_lines=()) -> str:
+                 log_target: str, extra_lines=(), backend: str | None = None) -> str:
     lines = [
         "# Generated automatically. Do not edit: change the config and re-run install.sh.",
         "# This instance only hosts the onion service; it carries no client traffic.",
@@ -88,7 +88,7 @@ def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
         "",
         "HiddenServiceDir %s" % HS_DIR,
         # A Unix socket only tor may open: no TCP port for local users to reach.
-        "HiddenServicePort 80 unix:%s" % APP_SOCKET,
+        "HiddenServicePort 80 %s" % (backend or ("unix:" + APP_SOCKET)),
         # Per-stream limits contain one abusive rendezvous circuit.
         "HiddenServiceMaxStreams %d" % max_streams,
         "HiddenServiceMaxStreamsCloseCircuit 1",
