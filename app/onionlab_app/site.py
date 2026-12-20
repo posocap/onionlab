@@ -405,12 +405,13 @@ def create_app(ctx):
         resp = redirect("/account")
         if user is not None:  # fresh token on every sign-in (no session fixation)
             resp.set_cookie(SESSION_COOKIE, ctx.auth.create_session(user))
+            ctx.csrf.rotate(resp)
         return resp
 
     def logout_post(req):
         if ctx.csrf.valid(req):
             ctx.auth.end_session(req.cookies.get(SESSION_COOKIE, ""))
-        return redirect("/").delete_cookie(SESSION_COOKIE)
+        return ctx.csrf.rotate(redirect("/").delete_cookie(SESSION_COOKIE))
 
     def account(req):
         user = current_user(req)

@@ -221,29 +221,40 @@ class Csrf:
     """Double-submit CSRF protection bound to a server secret.
 
     The browser holds a random ``csrf`` cookie (HttpOnly, SameSite=Strict);
-    every form carries HMAC(secret, cookie). A cross-site attacker can
-    neither read the cookie nor compute the HMAC.
+    every form carries HMAC(secret, csrf cookie, session cookie). A
+    cross-site attacker can neither read the cookies nor compute the HMAC.
+
+    The token is bound to the session: a token issued before sign-in (or
+    for another session) is not valid after it. ``rotate()`` issues a fresh
+    csrf cookie; the site calls it on sign-in and sign-out.
     """
 
     COOKIE = "csrf"
 
-    def __init__(self, secret: bytes):
+    def __init__(self, secret: bytes, session_cookie: str = "session"):
         self.secret = secret
+        self.session_cookie = session_cookie
 
-    def _mac(self, value: str) -> str:
-        return hmac.new(self.secret, value.encode(), hashlib.sha256).hexdigest()
+    def _mac(self, value: str, session: str) -> str:
+        msg = ("%s|%s" % (value, session)).encode()
+        return hmac.new(self.secret, msg, hashlib.sha256).hexdigest()
 
     def token(self, req: Request, resp_cookies: list) -> str:
         value = req.cookies.get(self.COOKIE, "")
         if len(value) != 43:
             value = secrets.token_urlsafe(32)
             resp_cookies.append((self.COOKIE, value))
-        return self._mac(value)
+        return self._mac(value, req.cookies.get(self.session_cookie, ""))
 
     def valid(self, req: Request) -> bool:
         value = req.cookies.get(self.COOKIE, "")
         supplied = req.form.get("csrf_token", "")
-        return len(value) == 43 and hmac.compare_digest(self._mac(value), supplied)
+        expected = self._mac(value, req.cookies.get(self.session_cookie, ""))
+        return len(value) == 43 and hmac.compare_digest(expected, supplied)
+
+    def rotate(self, resp: "Response") -> "Response":
+        """Give the browser a new csrf cookie (old tokens stop working)."""
+        return resp.set_cookie(self.COOKIE, secrets.token_urlsafe(32))
 
 
 def load_or_create_secret(path: str) -> bytes:

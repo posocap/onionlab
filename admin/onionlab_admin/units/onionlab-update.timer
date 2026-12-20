@@ -2,8 +2,11 @@
 Description=onionlab: daily tor and security updates
 
 [Timer]
-OnCalendar=daily
+# Time of day picked at random per install, plus a fresh random delay on
+# every run: no fixed, shared schedule that could tie servers together.
+OnCalendar=*-*-* @UPDATE_TIME@
 RandomizedDelaySec=4h
+FixedRandomDelay=false
 Persistent=true
 
 [Install]

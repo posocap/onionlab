@@ -760,6 +760,45 @@ def other_tor_processes() -> list:
     return found
 
 
+
+def service_tor_domains() -> list:
+    """SELinux domains of the running tor processes owned by the service's
+    tor user, read from /proc/<pid>/attr/current (empty when none run)."""
+    try:
+        uid = pwd.getpwnam(TOR_USER).pw_uid
+    except KeyError:
+        return []
+    domains = []
+    for proc in glob.glob("/proc/[0-9]*"):
+        try:
+            exe = os.readlink(proc + "/exe")
+            if os.path.basename(exe).split(" ")[0] != "tor" or os.stat(proc).st_uid != uid:
+                continue
+            with open(proc + "/attr/current", "rb") as fh:
+                label = fh.read().rstrip(b"\0\n").decode("ascii", "replace")
+        except OSError:
+            continue
+        parts = label.split(":")
+        domains.append(parts[2] if len(parts) >= 3 else label)
+    return domains
+
+
+def check_tor_confined() -> None:
+    """Under SELinux, the service's tor has NoNewPrivileges turned off so it
+    can enter tor_t. Prove it really did: refuse a tor running in any other
+    domain (for example unconfined_service_t after a policy change)."""
+    if not selinux_enabled():
+        return
+    domains = service_tor_domains()
+    if not domains:
+        raise Fatal("SELinux: could not find the service's running tor to check its domain")
+    wrong = sorted(set(d for d in domains if d != "tor_t"))
+    if wrong:
+        raise Fatal("SELinux: the service's tor runs as %s, not tor_t, so it is not confined "
+                    "(NoNewPrivileges is off for it); check the tor policy and file labels "
+                    "(restorecon -R /usr/bin/tor)" % ", ".join(wrong))
+
+
 # ======================================================================= relays
 
 def relay_signals() -> list:
@@ -798,8 +837,26 @@ def parse_port_spec(spec: str) -> tuple:
     return int(port), proto
 
 
-def render_firewall(ssh: set, allowed: list) -> str:
-    tcp = sorted(ssh | {p for p, proto in allowed if proto == "tcp"})
+def check_ssh_allow_from(ssh_from) -> None:
+    """Refuse an ssh_allow_from that leaves out the SSH session we run in."""
+    if not ssh_from:
+        return
+    conn = _ssh_connection()
+    if conn is None:
+        return
+    client = _plain_ip(conn[0])
+    if not any(client in net for net in ssh_from):
+        raise Fatal("[host] ssh_allow_from does not include this SSH session's address "
+                    "(%s): applying it would lock you out" % client)
+
+
+def render_firewall(ssh: set, allowed: list, ssh_from=None) -> str:
+    ssh_from = list(ssh_from or [])
+    extra_tcp = {p for p, proto in allowed if proto == "tcp"}
+    # With [host] ssh_allow_from, SSH ports are opened only to those networks
+    # (a port also listed in allow_ports stays open to everyone).
+    tcp = sorted((extra_tcp | ssh) if not ssh_from else extra_tcp)
+    scoped = sorted(ssh - extra_tcp) if ssh_from else []
     udp = sorted({p for p, proto in allowed if proto == "udp"})
     rules = [
         "#!/usr/sbin/nft -f",
@@ -823,6 +880,13 @@ def render_firewall(ssh: set, allowed: list) -> str:
         "    udp sport 67 udp dport 68 accept",
         "    ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept",
     ]
+    if scoped:
+        ports = ", ".join(map(str, scoped))
+        for fam, nets in (("ip", [n for n in ssh_from if n.version == 4]),
+                          ("ip6", [n for n in ssh_from if n.version == 6])):
+            if nets:
+                rules.append("    %s saddr { %s } tcp dport { %s } ct state new accept"
+                             % (fam, ", ".join(str(n) for n in nets), ports))
     if tcp:
         rules.append("    tcp dport { %s } ct state new accept" % ", ".join(map(str, tcp)))
     if udp:
@@ -901,14 +965,16 @@ def firewall_intact(state: dict) -> bool:
     return digest is not None and digest == state.get("firewall_digest")
 
 
-def apply_firewall(services: Services, ssh: set, allowed: list, state: dict) -> None:
+def apply_firewall(services: Services, ssh: set, allowed: list, state: dict,
+                   ssh_from=None) -> None:
     nft = nft_binary()
     if not nft or not firewall_supported():
         warn("this kernel/container does not allow nftables rules (common on OpenVZ/LXC VPS); "
              "firewall NOT applied — use your provider's firewall to block inbound traffic")
         state["firewall"] = "unsupported"
         return
-    ruleset = render_firewall(ssh, allowed)
+    check_ssh_allow_from(ssh_from)
+    ruleset = render_firewall(ssh, allowed, ssh_from)
     write_file(NFT_PATH, ruleset, 0o600)
     check = run([nft, "-c", "-f", NFT_PATH], check=False)
     if check.returncode != 0:
@@ -920,6 +986,8 @@ def apply_firewall(services: Services, ssh: set, allowed: list, state: dict) -> 
        % (", ".join(map(str, sorted(ssh | {p for p, t in allowed if t == "tcp"}))) or "none",
           "; open UDP: " + ", ".join(str(p) for p, t in allowed if t == "udp")
           if any(t == "udp" for _p, t in allowed) else ""))
+    if ssh_from:
+        ok("SSH accepts new connections only from: %s" % ", ".join(str(n) for n in ssh_from))
 
 
 def remove_firewall() -> None:

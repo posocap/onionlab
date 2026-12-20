@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import os
 
+from .config import contained_path
 from .web import Response, Router, StaticFiles, WsgiApp, text_response
 
 
 def create_app(ctx):
-    root = os.path.join(ctx.site_dir, ctx.config.get("app", "static_root", fallback="static"))
+    root = contained_path(ctx.site_dir, ctx.config.get("app", "static_root", fallback="static"),
+                          "[app] static_root")
     if not os.path.isdir(root):
         raise FileNotFoundError("static site directory not found: %s" % root)
     files = StaticFiles(root)

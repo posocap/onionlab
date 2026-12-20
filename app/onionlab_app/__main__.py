@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tempfile
 
 from . import __version__
 from .config import ConfigError, build
@@ -31,6 +32,12 @@ def main(argv=None) -> int:
         parser.error("refusing to listen on a non-loopback address")
     # systemd may pass several state dirs separated by ':'; we use the first.
     state_dir = args.state_dir.split(":")[0]
+    scratch = None
+    if args.check:
+        # --check must not change anything: build against a throwaway state
+        # dir so no csrf.key, captcha key or account database is created.
+        scratch = tempfile.TemporaryDirectory(prefix="onionlab-check-")
+        state_dir = scratch.name
     try:
         wsgi_app, cfg = build(args.config, args.site_dir, state_dir)
         values = {"max_connections": (cfg.getint("max_connections"), 1, 4096),
@@ -49,6 +56,9 @@ def main(argv=None) -> int:
     except (ConfigError, ValueError, OSError) as exc:
         sys.stderr.write("configuration error: %s\n" % exc)
         return 2
+    finally:
+        if scratch is not None:
+            scratch.cleanup()
     if args.check:
         print("configuration OK (site=%s)" % cfg.get("site"))
         return 0

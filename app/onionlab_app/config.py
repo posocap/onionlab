@@ -43,6 +43,24 @@ class ConfigError(Exception):
     pass
 
 
+
+def contained_path(base: str, value: str, what: str) -> str:
+    """Return ``value`` joined to ``base``, refusing anything that escapes it.
+
+    ``value`` must be relative, with no ``..`` part; the resolved path
+    (symlinks included) must stay inside ``base``.
+    """
+    value = (value or "").strip()
+    if not value or os.path.isabs(value) or ".." in value.replace("\\", "/").split("/"):
+        raise ConfigError("%s must be a relative path inside %s (got %r)" % (what, base, value))
+    path = os.path.join(base, value)
+    real_base = os.path.realpath(base)
+    real = os.path.realpath(path)
+    if real != real_base and not real.startswith(real_base + os.sep):
+        raise ConfigError("%s resolves outside %s" % (what, base))
+    return path
+
+
 def read_config(path: str | None) -> configparser.ConfigParser:
     parser = configparser.ConfigParser(interpolation=None)
     parser.read_dict({"app": APP_DEFAULTS, "captcha": {"provider": "circle"},
@@ -123,7 +141,7 @@ def build(config_path: str | None, site_dir: str, state_dir: str):
         captcha=captcha, auth=auth,
         templates=Templates([os.path.join(site_dir, "templates"),
                              os.path.join(PACKAGE_DIR, "templates")]),
-        csrf=Csrf(load_or_create_secret(os.path.join(state_dir, "csrf.key"))),
+        csrf=Csrf(load_or_create_secret(os.path.join(state_dir, "csrf.key")), "session"),
         security_headers=headers,
     )
     factory = import_object(app_cfg.get("site", "demo"), BUILTIN_SITES)

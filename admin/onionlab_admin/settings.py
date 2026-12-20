@@ -17,7 +17,7 @@ DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
     "tor": {"pow": "auto", "max_streams": "32", "bridges": "auto", "bridge_lines": "",
             "identity": ""},
-    "host": {"firewall": "yes", "allow_ports": "",
+    "host": {"firewall": "yes", "allow_ports": "", "ssh_allow_from": "",
              "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
              "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",
              "allow_relay_host": "no"},
@@ -102,6 +102,7 @@ class Settings:
                                 % (self.bridge_lines.index(line) + 1, kind))
         for spec in self.allow_ports_raw:
             parse_port_spec(spec)
+        self.ssh_allow_from
 
     # ------------------------------------------------------------ accessors
     @property
@@ -163,6 +164,18 @@ class Settings:
     def allow_ports(self) -> list:
         from .host import parse_port_spec
         return [parse_port_spec(p) for p in self.allow_ports_raw]
+
+    @property
+    def ssh_allow_from(self) -> list:
+        """Networks allowed to open new SSH connections (empty: any)."""
+        import ipaddress
+        nets = []
+        for item in self.parser.get("host", "ssh_allow_from").replace(",", " ").split():
+            try:
+                nets.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                raise Fatal("[host] ssh_allow_from: %r is not an IP address or network" % item)
+        return nets
 
     def host(self, key: str) -> bool:
         return self._bool("host", key)
