@@ -7,13 +7,15 @@ to a web server) the provider cannot easily tell Tor is in use at all.
 Bridges then act as the service's entry guards.
 
 Modes ([tor] bridges in onionlab.ini):
-  none    connect to the Tor network directly (default)
-  auto    ask the Tor Project's bridge service (the "Moat" API that Tor
-          Browser's Connection Assist uses) for obfs4/webtunnel bridges, test
-          them, keep the working ones. Costs one HTTPS request from this
-          server to bridges.torproject.org; on Debian/Ubuntu the Tor package
-          repository is torproject.org too. For maximum stealth obtain
-          bridges out-of-band and use 'manual' with [host] tor_repo = no.
+  none    connect to the Tor network directly (needs --allow-direct)
+  auto    (default) use the offline bundle's spare bridges; without a bundle,
+          ask the Tor Project's bridge service (the "Moat" API that Tor
+          Browser's Connection Assist uses) for obfs4/webtunnel bridges: at
+          most two HTTPS requests per fetch from this server to
+          bridges.torproject.org (and a failed install may fetch again). On
+          Debian/Ubuntu the Tor package repository is torproject.org too. For
+          maximum stealth obtain bridges out-of-band and use 'manual' with
+          [host] tor_repo = no.
   manual  use the lines in [tor] bridge_lines (one per line)
 
 snowflake and meek are left out on purpose: they are brokered through

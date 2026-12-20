@@ -46,6 +46,61 @@ NAMES = {
 }
 
 
+
+def openpgp_primary_fingerprints(data: bytes) -> list:
+    """Fingerprints (upper-case hex) of the v4 primary public keys in a binary
+    or ASCII-armoured OpenPGP keyring. Raises Fatal on anything it cannot
+    parse, so a malformed keyring is refused rather than waved through."""
+    import base64
+    import hashlib
+    if data.lstrip().startswith(b"-----BEGIN PGP"):
+        lines = data.decode("ascii", "replace").splitlines()
+        body, started = [], False
+        for line in lines:
+            if line.startswith("-----BEGIN"):
+                started = True
+                continue
+            if line.startswith("-----END"):
+                break
+            if started and line.strip() and ":" not in line and not line.startswith("="):
+                body.append(line.strip())
+        try:
+            data = base64.b64decode("".join(body), validate=True)
+        except ValueError:
+            raise Fatal("the Tor Project keyring is not valid OpenPGP armour")
+    fprs, pos = [], 0
+    while pos < len(data):
+        head = data[pos]
+        if not head & 0x80:
+            raise Fatal("the Tor Project keyring is not a valid OpenPGP keyring")
+        if head & 0x40:                       # new-format packet header
+            tag = head & 0x3F
+            first = data[pos + 1]
+            if first < 192:
+                length, hdr = first, 2
+            elif first < 224:
+                length, hdr = ((first - 192) << 8) + data[pos + 2] + 192, 3
+            elif first == 255:
+                length, hdr = int.from_bytes(data[pos + 2:pos + 6], "big"), 6
+            else:
+                raise Fatal("the Tor Project keyring uses partial packet lengths; refusing it")
+        else:                                 # old-format packet header
+            tag, ltype = (head >> 2) & 0x0F, head & 0x03
+            if ltype == 3:
+                raise Fatal("the Tor Project keyring has an indeterminate-length packet")
+            size = (1, 2, 4)[ltype]
+            length, hdr = int.from_bytes(data[pos + 1:pos + 1 + size], "big"), 1 + size
+        body = data[pos + hdr:pos + hdr + length]
+        if len(body) != length:
+            raise Fatal("the Tor Project keyring is truncated")
+        if tag == 6:                          # public-key packet (primary key)
+            if not body or body[0] != 4:
+                raise Fatal("the Tor Project keyring holds a non-v4 primary key")
+            fprs.append(hashlib.sha1(b"\x99" + len(body).to_bytes(2, "big") + body)
+                        .hexdigest().upper())
+        pos += hdr + length
+    return fprs
+
 class Packages:
     def __init__(self, distro: Distro, state: dict, bundle=None, proxy=None):
         """``bundle``: an offline.Bundle; packages then come only from it.
@@ -373,15 +428,13 @@ class Packages:
             return False
         with open(keyring, "rb") as fh:
             key = fh.read()
-        if which("gpg"):
-            with tempfile.TemporaryDirectory() as home:
-                os.chmod(home, 0o700)
-                listing = subprocess.run(
-                    ["gpg", "--homedir", home, "--batch", "--with-colons", "--show-keys",
-                     "--with-fingerprint", "-"], input=key, capture_output=True).stdout.decode()
-            fprs = [l.split(":")[9] for l in listing.splitlines() if l.startswith("fpr:")]
-            if not fprs or fprs[0] != TOR_KEY_FPR:
-                raise Fatal("the bundle's Tor Project key has the wrong fingerprint; refusing it")
+        # Checked in Python (no gpg needed, so it can never be skipped): the
+        # keyring must hold exactly one primary key, and it must be the Tor
+        # Project's. Extra primary keys would also be trusted for the repo.
+        primaries = openpgp_primary_fingerprints(key)
+        if primaries != [TOR_KEY_FPR]:
+            raise Fatal("the bundle's Tor Project keyring is not exactly the Tor Project's key "
+                        "(found %d primary key(s)); refusing it" % len(primaries))
         arch = run(["dpkg", "--print-architecture"]).stdout.strip()
         write_file(TOR_KEYRING, key, 0o644)
         # Written here, never copied from the bundle.
