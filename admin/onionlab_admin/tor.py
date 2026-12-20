@@ -165,19 +165,39 @@ def normalize_client_key(text: str) -> str:
     return key
 
 
-def list_clients() -> dict:
-    clients = {}
+def _scan_clients():
+    """Return ({name: key} for valid client files, [problem descriptions])."""
+    clients, problems = {}, []
     if not os.path.isdir(CLIENTS_DIR):
-        return clients
+        return clients, problems
     for name in sorted(os.listdir(CLIENTS_DIR)):
         if not name.endswith(".auth"):
             continue
+        stem = name[:-5]
         try:
             with open(os.path.join(CLIENTS_DIR, name), encoding="ascii") as fh:
-                clients[name[:-5]] = fh.read().strip().split(":")[-1]
-        except OSError:
+                text = fh.read().strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append("%s: unreadable (%s)" % (name, exc.__class__.__name__))
             continue
-    return clients
+        if not CLIENT_NAME_RE.match(stem) or not text.startswith("descriptor:x25519:"):
+            problems.append("%s: not a valid client file" % name)
+            continue
+        try:
+            clients[stem] = normalize_client_key(text)
+        except Fatal:
+            problems.append("%s: invalid key" % name)
+    return clients, problems
+
+
+def list_clients() -> dict:
+    """Valid client-auth files only (malformed or unreadable ones are left out)."""
+    return _scan_clients()[0]
+
+
+def client_file_problems() -> list:
+    """Client-auth files that tor would refuse or that cannot be read."""
+    return _scan_clients()[1]
 
 
 def write_client(name: str, public_key: str) -> None:

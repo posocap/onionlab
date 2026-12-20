@@ -2,9 +2,11 @@
 Description=onionlab: periodic health check
 
 [Timer]
-OnBootSec=5min
-OnUnitActiveSec=5min
-AccuracySec=30s
+# Intervals picked at random per install, plus a random delay on every run.
+OnBootSec=@WATCHDOG_BOOT@
+OnUnitActiveSec=@WATCHDOG_EVERY@
+RandomizedDelaySec=@WATCHDOG_JITTER@
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

@@ -82,7 +82,13 @@ class SQLiteAuth:
     enabled = True
 
     def __init__(self, options: dict, state_dir: str):
-        self.path = options.get("database") or os.path.join(state_dir, "accounts.db")
+        db_name = options.get("database", "").strip() or "accounts.db"
+        if os.path.basename(db_name) != db_name or db_name in (".", ".."):
+            # Keep the account database inside the state dir, which the
+            # service's sandbox makes writable; never a path chosen elsewhere.
+            raise ValueError("[auth] database must be a plain file name (it is kept in the "
+                             "app's state directory), got %r" % db_name)
+        self.path = os.path.join(state_dir, db_name)
         self.idle_timeout = int(options.get("session_idle_seconds", 2 * 3600))
         self.max_age = int(options.get("session_max_seconds", 24 * 3600))
         hashes = int(options.get("max_concurrent_hashes", 2))

@@ -16,7 +16,7 @@ from .common import (SLUG, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
                      TOR_RUN_DIR, TORRC_PATH, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
-                     Services, chown_tree, in_container, info, load_state, ok, remove_path, run, save_state, warn,
+                     Services, chown_tree, in_container, info, load_state, ok, remove_path, run, save_state, selinux_enabled, warn,
                      which, write_file)
 from .install import app_check
 from .packages import Packages
@@ -129,9 +129,17 @@ def status(args) -> int:
     else:
         r.note("no post-quantum link TLS: tor is linked against OpenSSL %s (needs >= 3.5 and "
                "tor >= 0.4.8.17; e.g. Debian 13, Fedora 42+)" % (".".join(map(str, ssl)) or "?"))
+    if selinux_enabled():
+        domains = host.service_tor_domains()
+        if domains and set(domains) == {"tor_t"}:
+            r.ok("SELinux: tor runs confined in tor_t")
+        elif domains:
+            r.fail("SELinux: tor runs as %s, not tor_t (not confined)" % ", ".join(sorted(set(domains))))
     clients = tor.list_clients()
     r.note("client authorization: %s" % ("%d client(s): %s" % (len(clients), ", ".join(clients))
                                         if clients else "off (anyone with the address can connect)"))
+    for problem in tor.client_file_problems():
+        r.fail("client authorization file %s" % problem)
 
     # app
     if settings.backend == "builtin":
@@ -246,7 +254,8 @@ def check(args) -> int:
             if args.heal and host.nft_binary():
                 warn("restoring the firewall rules")
                 try:
-                    host.apply_firewall(services, host.ssh_ports(), settings.allow_ports, state)
+                    host.apply_firewall(services, host.ssh_ports(), settings.allow_ports, state,
+                                       settings.ssh_allow_from)
                 except (Fatal, OSError) as exc:
                     warn("could not restore the firewall: %s" % exc)
                 if host.firewall_intact(state):

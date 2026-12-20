@@ -8,6 +8,7 @@ import json
 import os
 import re
 import pwd
+import secrets
 import shutil
 import socket
 import sys
@@ -217,8 +218,23 @@ def _render(name: str, values: dict) -> str:
     return text
 
 
+def _timer_values(state: dict) -> dict:
+    """Per-install random timer settings, kept in the state so re-runs do not
+    rewrite the units. Nothing about the schedule is a fixed, shared value."""
+    rng = secrets.SystemRandom()
+    t = state.get("timers")
+    if not isinstance(t, dict) or set(t) != {"update", "boot", "every", "jitter"}:
+        t = {"update": "%02d:%02d:%02d" % (rng.randrange(24), rng.randrange(60), rng.randrange(60)),
+             "boot": rng.randrange(150, 540),      # seconds
+             "every": rng.randrange(240, 480),
+             "jitter": rng.randrange(45, 150)}
+        state["timers"] = t
+    return {"UPDATE_TIME": t["update"], "WATCHDOG_BOOT": "%ds" % t["boot"],
+            "WATCHDOG_EVERY": "%ds" % t["every"], "WATCHDOG_JITTER": "%ds" % t["jitter"]}
+
+
 def _install_units(services: Services, tor_bin: str, auto_updates: bool,
-                   firewall: bool = True) -> bool:
+                   firewall: bool = True, state: dict | None = None) -> bool:
     """Write service definitions; return True if any changed."""
     nft = host.nft_binary() or "/usr/sbin/nft"
     notify = tor.has_systemd_notify(tor_bin)
@@ -229,6 +245,7 @@ def _install_units(services: Services, tor_bin: str, auto_updates: bool,
         "TOR_NOTIFY_LINES": "NotifyAccess=main\nWatchdogSec=1min" if notify else "",
     }
     values.update(host.selinux_unit_values())
+    values.update(_timer_values(state if state is not None else {}))
     changed = False
     if services.kind == "systemd":
         for name in sorted(os.listdir(UNITS_SRC)):
@@ -484,6 +501,11 @@ def preflight(settings: Settings, services: Services, state: dict, args=None) ->
     if settings.bridges_mode == "none" and not (args and args.allow_direct):
         raise Fatal("[tor] bridges = none connects this server to the Tor network directly "
                     "(visible to its provider); use bridges, or accept that with --allow-direct")
+    if settings.host("auto_updates") and not settings.host("updates_via_tor") and \
+            not (args and args.allow_direct):
+        raise Fatal("[host] updates_via_tor = no makes this server fetch updates directly "
+                    "(visible to its provider); keep it on, or accept that with --allow-direct")
+    host.check_ssh_allow_from(settings.ssh_allow_from)
     running = _system_tor_running(services, state)
     stray = [p for p in host.other_tor_processes()
              if not (running and args and args.stop_system_tor)]
@@ -687,8 +709,9 @@ def install(args) -> int:
     save_state(state)
     if not tor_preinstalled:
         _disable_distro_tor(services, state)
-    if services.kind == "systemd" and settings.host("auto_updates") and \
-            settings.host("updates_via_tor"):
+    if services.kind == "systemd" and settings.host("updates_via_tor"):
+        # The distribution's own update timers fetch directly; switch them off
+        # whether or not onionlab's own (Tor-routed) updates are enabled.
         _disable_direct_updaters(services, state)     # before tor ever starts
 
     tor_bin = tor.tor_binary()
@@ -707,7 +730,8 @@ def install(args) -> int:
     _ensure_web_group(state)
     save_state(state)
     if settings.host("firewall"):
-        host.apply_firewall(services, ssh, settings.allow_ports, state)
+        host.apply_firewall(services, ssh, settings.allow_ports, state,
+                           settings.ssh_allow_from)
     else:
         _disable_firewall(services, state)
     save_state(state)
@@ -766,7 +790,7 @@ def install(args) -> int:
                     "with --public; if private, restore its client files first.")
     tor.verify_clients_loadable(tor_bin)   # fail closed, before anything is published
     units_changed = _install_units(services, tor_bin, settings.host("auto_updates"),
-                                   state.get("firewall") == "applied")
+                                   state.get("firewall") == "applied", state)
     _container_sandbox_compat(services, state)
     save_state(state)
 
@@ -821,6 +845,7 @@ def install(args) -> int:
                                     "(check: journalctl -u onionlab-tor)")
                 elif not ctl.has_descriptor(address):
                     raise Fatal("tor is running but has no onion service descriptor")
+            host.check_tor_confined()
             break
         except _BridgesStalled as exc:
             mark_bridges_bad(state, bridge_lines)
@@ -861,10 +886,10 @@ def install(args) -> int:
         services.enable(TIMER_WATCHDOG, now=True)
         if settings.host("auto_updates"):
             services.enable(TIMER_UPDATE, now=True)
-            if settings.host("updates_via_tor"):
-                _disable_direct_updaters(services, state)   # again: packages may add timers
         else:
             services.disable(TIMER_UPDATE)
+        if settings.host("updates_via_tor"):
+            _disable_direct_updaters(services, state)   # again: packages may add timers
     else:
         _ensure_openrc_cron(services, state)
 

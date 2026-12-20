@@ -12,8 +12,15 @@ How the download is disguised on *this* computer:
   * Downloads go through Tor when a local Tor SOCKS port answers (9050 or
     9150; or --proxy), so your own network sees only Tor.
   * A random number of randomly chosen everyday packages (decoys) is
-    downloaded in the same shuffled batch, so the set fetched here does not
-    match what ends up on the server. Decoys are discarded afterwards.
+    downloaded in the same shuffled batch. This adds noise only: tor and its
+    keyring are always in the batch, and the decoy pool is public (DECOYS
+    below), so someone who sees the whole set can still subtract it. Decoys
+    are discarded afterwards.
+
+The containers run without most Linux capabilities and with
+no-new-privileges. The download container shares this computer's network
+only so it can reach a local Tor SOCKS port; give it --proxy pointing at a
+Tor you trust, as everything it fetches goes through that proxy.
 
 Packages are resolved and downloaded inside a disposable container of the
 target distribution (podman or docker), with that distribution's own
@@ -87,6 +94,12 @@ DECOYS = {
             "rclone", "restic", "git-lfs", "nodejs", "php-cli", "mariadb", "ImageMagick",
             "perl-Image-ExifTool", "firewalld", "cockpit"],
 }
+
+# Containers get only what a package manager needs: no other capabilities,
+# no privilege gain (setuid binaries cannot raise them again), bounded pids.
+HARDEN = ["--cap-drop", "ALL"] + [a for c in ("CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID",
+                                                "SETGID", "KILL") for a in ("--cap-add", c)] \
+    + ["--security-opt", "no-new-privileges", "--pids-limit", "512"]
 
 DEB_SCRIPT = r"""
 set -eu
@@ -265,6 +278,12 @@ def pull(eng: str, image: str, proxy: str) -> str:
     out = subprocess.run([eng, "image", "inspect", "--format", "{{.Digest}}", image],
                          capture_output=True, text=True).stdout.strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", out):
+        # docker has no .Digest; its RepoDigests entries are NAME@sha256:...
+        repo = subprocess.run([eng, "image", "inspect", "--format",
+                               "{{range .RepoDigests}}{{println .}}{{end}}", image],
+                              capture_output=True, text=True).stdout.split()
+        out = next((r.split("@", 1)[1] for r in repo if "@sha256:" in r), "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", out):
         die("could not determine the digest of %s" % image)
     return out
 
@@ -335,7 +354,10 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
     work = tempfile.mkdtemp(prefix="bundle-")   # 0700: spare bridges, unsigned files
     script = DEB_SCRIPT if family == "deb" else RPM_SCRIPT
     digest = pull(eng, image, proxy)
-    cmd = [eng, "run", "--rm", "--platform", "linux/" + arch, "-v", work + ":/out:Z",
+    # Run exactly the image that was pulled and recorded (a tag can move
+    # between the pull and the run).
+    pinned = image.split("@")[0].rsplit(":", 1)[0] + "@" + digest
+    cmd = [eng, "run", "--rm", "--platform", "linux/" + arch] + HARDEN + ["-v", work + ":/out:Z",
            "-e", "PROXY=" + proxy, "-e", "TORREPO=" + ("1" if tor_repo else "0"),
            "-e", "FPR=" + TOR_KEY_FPR,
            "-e", "NEEDED=" + " ".join(NEEDED[family]),
@@ -347,12 +369,12 @@ def build(target: str, arch: str, proxy: str, decoys: bool, tor_repo: bool, out:
            "-e", "DECOYS=" + " ".join(chosen)]
     if proxy:
         cmd += ["--network", "host"]
-    cmd += [image, "sh", "-c", script]
+    cmd += [pinned, "sh", "-c", script]
     if subprocess.run(cmd).returncode != 0:
         shutil.rmtree(work, ignore_errors=True)
         die("package download failed (see messages above)")
-    proof = subprocess.run([eng, "run", "--rm", "--network", "none", "--platform", "linux/" + arch,
-                            "-v", work + ":/b:ro,Z", image, "sh", "-c",
+    proof = subprocess.run([eng, "run", "--rm", "--network", "none", "--platform", "linux/" + arch]
+                           + HARDEN + ["-v", work + ":/b:ro,Z", pinned, "sh", "-c",
                             DEB_PROOF if family == "deb" else RPM_PROOF],
                            capture_output=True, text=True)
     if proof.returncode != 0:
