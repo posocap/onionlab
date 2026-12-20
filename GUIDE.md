@@ -319,4 +319,3 @@ On the server:
 | `/etc/onionlab/` | the installed settings |
 | `/usr/local/lib/onionlab/` | the installed program |
 
-How it works inside, and the security reasoning: [AUDIT.md](AUDIT.md).

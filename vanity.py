@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate a vanity onion address on your own computer.
 
-    python3 vanity.py vault                  (or: python3 wizard.py vanity vault)
-    python3 vanity.py vault --out ./identity
+    python3 vanity.py mysite                (or: python3 wizard.py vanity mysite)
+    python3 vanity.py mysite --out ./identity
 
 Runs mkp224o (github.com/cathugger/mkp224o) in a disposable container, so
 no compiler is needed here and nothing runs on the server. The pinned
