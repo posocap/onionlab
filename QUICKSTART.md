@@ -16,7 +16,7 @@ own computer**; only steps 5–6 touch the server.
 ## 1. Get the files
 
 ```sh
-git clone -b onionlab https://github.com/posocap/theVault-Darknet-Market.git onionlab
+git clone https://github.com/posocap/onionlab
 cd onionlab
 ```
 
@@ -117,4 +117,4 @@ common ones:
 | this system cannot give the full protection | usually a container-type VPS: better to use a real VM; or add `--allow-weaker` |
 
 Next steps (customizing, your own address, replacing the demo with your
-site, day-to-day use): [GUIDE.md](GUIDE.md). Security design: [AUDIT.md](AUDIT.md).
+site, day-to-day use): [GUIDE.md](GUIDE.md).
