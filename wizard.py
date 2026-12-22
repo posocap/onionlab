@@ -233,6 +233,7 @@ def interactive() -> int:
     print("  SSH: always key-only. Put your public key on the server first (ssh-copy-id).")
     text = set_value(text, "host", "auto_updates",
                      "yes" if yes("  Daily automatic tor + security updates?") else "no")
+    text = resolution_and_logs(text)
     bridges = choose("\nHide that the server uses Tor from its hosting network (bridges)?", [
         ("auto", "use bridges (from the offline bundle) - recommended"),
         ("manual", "paste bridge lines you obtained yourself"),
@@ -287,6 +288,26 @@ def interactive() -> int:
           "  sudo ./install.sh")
     return 0
 
+
+def resolution_and_logs(text: str) -> str:
+    """[host] dns and [host] old_logs: two leaks that survive the rest."""
+    dns = choose("  How should this machine resolve names?", [
+        ("encrypted", "DNS over TLS, so the provider sees no query contents - recommended"),
+        ("plain", "as the image configured it (the provider sees every lookup)"),
+        ("off", "not at all (only with an offline bundle; the clock daemon loses lookups)"),
+    ])
+    text = set_value(text, "host", "dns", {1: "encrypted", 2: "plain", 3: "off"}[dns])
+    if dns == 1:
+        print("  If TLS to those resolvers cannot be reached, the install puts the previous\n"
+              "  ones back and says so, rather than leaving the server unable to resolve.")
+    elif dns == 3:
+        print("  Make sure you install from an offline bundle; the clock daemon and any\n"
+              "  backend of your own will not be able to look names up.")
+    print("  System logs already on disk hold this machine's history from before onionlab,\n"
+          "  the login that installed it included. Memory-only logging does not remove them.")
+    text = set_value(text, "host", "old_logs", "purge" if yes(
+        "  Delete those older on-disk system logs?") else "keep")
+    return text
 
 # ------------------------------------------------- keeping the login and the onion apart
 

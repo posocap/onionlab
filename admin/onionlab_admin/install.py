@@ -261,6 +261,21 @@ def _ensure_ssh_onion_client(port: int | None):
     return ("admin1", private)
 
 
+
+def _purge_old_logs(settings, args) -> bool:
+    """Whether to delete the pre-install on-disk journal. A command-line flag
+    wins over [host] old_logs, and is written back so the next run agrees."""
+    if getattr(args, "keep_old_logs", False) and getattr(args, "purge_old_logs", False):
+        raise Fatal("--purge-old-logs and --keep-old-logs contradict each other")
+    if getattr(args, "keep_old_logs", False):
+        settings.set("host", "old_logs", "keep")
+        return False
+    if getattr(args, "purge_old_logs", False):
+        settings.set("host", "old_logs", "purge")
+        return True
+    return settings.purge_old_logs
+
+
 def _schedule_publication(settings: Settings, state: dict) -> bool:
     """Pick (once) when this service goes live and say whether it is still
     being held back. Until then tor makes no network connection at all, so a
@@ -804,7 +819,7 @@ def install(args) -> int:
 
     # ---- key-only SSH and kernel/log hardening before anything is published
     host.harden_sshd(services, state)
-    hardening.apply(settings, services, state, args.purge_old_logs)
+    hardening.apply(settings, services, state, _purge_old_logs(settings, args))
     save_state(state)
 
     # ---- tor instance

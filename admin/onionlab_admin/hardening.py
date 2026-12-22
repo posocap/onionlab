@@ -16,6 +16,9 @@ Each piece is a drop-in file of ours, removed by uninstall:
 * Name resolver (systemd-resolved): LLMNR and multicast DNS off. Both are on
   by default on some images (Fedora Cloud): they listen on public addresses
   (5355, 5353) and answer the local network with this machine's hostname.
+  [host] dns also decides whether this machine's own lookups go out encrypted
+  (DNS over TLS, the default), in cleartext, or not at all. Cleartext queries
+  tell the hosting network and its resolver which names this server looks up.
 """
 
 from __future__ import annotations
@@ -198,22 +201,85 @@ def apply_logs(services, state: dict, purge_old: bool = False) -> None:
             else:
                 os.unlink(path)
         ok("deleted %d MB of older on-disk system logs" % (old // 1000000))
+        state.pop("old_logs_on_disk", None)
     elif old:
-        warn("%d MB of system logs written before onionlab remain on disk in %s; add "
-             "--purge-old-logs to delete them" % (max(1, old // 1000000), PERSISTENT_JOURNAL))
+        warn("%d MB of system logs written before onionlab remain on disk in %s. They hold "
+             "this machine's history from before onionlab existed on it, the login that "
+             "installed it included. Delete them with --purge-old-logs, or set "
+             "[host] old_logs = purge" % (max(1, old // 1000000), PERSISTENT_JOURNAL))
+        state["old_logs_on_disk"] = old
     ok("system logs kept in memory only (2 days, 64 MB)")
 
 
-def apply_resolver(services, state: dict) -> None:
-    """Switch off systemd-resolved's LLMNR and mDNS listeners (always: they
-    serve nothing an onion service needs and announce the hostname)."""
+def resolved_conf(mode: str = "plain", servers=()) -> str:
+    """The resolved drop-in for a [host] dns mode. LLMNR and multicast DNS
+    are off in every mode: they listen on public addresses and answer the
+    local network with this machine's hostname."""
+    lines = ["# no LLMNR or multicast DNS (public listeners that announce the hostname)",
+             "[Resolve]", "LLMNR=no", "MulticastDNS=no"]
+    if mode == "encrypted":
+        lines += ["# every query leaves this machine inside TLS, to a resolver whose",
+                  "# certificate name is checked. The hosting network sees that there is",
+                  "# DNS traffic, never what is in it.",
+                  "DNS=" + " ".join(servers),
+                  "FallbackDNS=",
+                  "DNSOverTLS=yes",
+                  "DNSSEC=allow-downgrade",
+                  "Domains=~."]
+    elif mode == "off":
+        lines += ["# no name resolution at all: nothing here needs it (updates go over Tor,",
+                  "# which resolves at the exit; an offline bundle downloads nothing).",
+                  "DNS=",
+                  "FallbackDNS=",
+                  "Domains=~."]
+    return "\n".join(lines) + "\n"
+
+
+def _resolves(name: str = "example.org") -> bool:
+    """Whether the machine can still resolve a name (resolvectl, else getent)."""
+    if which("resolvectl"):
+        probe = run(["resolvectl", "query", "--cache=no", name], check=False)
+    elif which("getent"):
+        probe = run(["getent", "hosts", name], check=False)
+    else:
+        return True                      # nothing to test with; assume it works
+    return probe.returncode == 0
+
+
+def apply_resolver(services, state: dict, mode: str = "plain", servers=()) -> None:
+    """Switch off systemd-resolved's LLMNR and mDNS listeners (always), and
+    apply the [host] dns mode. Encryption is never allowed to leave the
+    machine unable to resolve: if the resolvers cannot be reached over TLS,
+    the previous configuration is put back and the gap is reported, here and
+    by every later status run."""
     if services.kind != "systemd" or run(["systemctl", "is-active", "--quiet",
                                            "systemd-resolved"], check=False).returncode != 0:
+        if mode == "encrypted":
+            state["dns"] = "unencrypted: no systemd-resolved on this machine"
+            warn("no systemd-resolved here, so [host] dns = encrypted cannot be applied: "
+                 "this machine's DNS queries stay visible to its hosting network")
         return
-    write_file(RESOLVED_PATH, "# no LLMNR or multicast DNS (public listeners that "
-               "announce the hostname)\n[Resolve]\nLLMNR=no\nMulticastDNS=no\n", 0o644)
+    write_file(RESOLVED_PATH, resolved_conf(mode, servers), 0o644)
     if run(["systemctl", "restart", "systemd-resolved"], check=False).returncode != 0:
         raise Fatal("systemd-resolved did not restart after switching off LLMNR/mDNS")
+    if mode == "encrypted" and not _resolves():
+        # Port 853 blocked, or a resolver that does not answer over TLS.
+        write_file(RESOLVED_PATH, resolved_conf("plain"), 0o644)
+        run(["systemctl", "restart", "systemd-resolved"], check=False)
+        state["dns"] = "unencrypted: DNS over TLS did not resolve (port 853 blocked?)"
+        warn("DNS over TLS to %s did not resolve, so the previous resolvers are back in "
+             "place: this machine's DNS queries stay visible to its hosting network. "
+             "Set [host] dns = plain to accept that, or name resolvers that answer on "
+             "port 853." % ", ".join(servers))
+    elif mode == "encrypted":
+        state["dns"] = "encrypted"
+        ok("name resolution: DNS over TLS only (%s), no cleartext queries"
+           % ", ".join(s.split("#")[0] for s in servers))
+    elif mode == "off":
+        state["dns"] = "off"
+        ok("name resolution: off (nothing on this machine resolves names)")
+    else:
+        state["dns"] = "plain"
     from . import host
     import time
     for _ in range(10):
@@ -252,6 +318,7 @@ def remove(services, state: dict) -> None:
         if services.kind == "systemd":
             run(["systemctl", "try-restart", "systemd-resolved"], check=False)
     state.pop("resolver_multicast_off", None)
+    state.pop("dns", None)
     state.pop("kernel_hardening", None)
     state.pop("volatile_logs", None)
     if removed:
@@ -282,7 +349,7 @@ def apply(settings, services, state: dict, purge_old: bool = False) -> None:
         os.unlink(JOURNALD_PATH)
         run(["systemctl", "restart", "systemd-journald"], check=False)
         state.pop("volatile_logs", None)
-    apply_resolver(services, state)
+    apply_resolver(services, state, settings.dns, settings.dns_servers)
 
 
-__all__ = ["apply", "remove", "sysctl_mismatches", "Fatal"]
+__all__ = ["apply", "remove", "sysctl_mismatches", "resolved_conf", "Fatal"]

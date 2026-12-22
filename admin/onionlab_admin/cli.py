@@ -47,7 +47,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-system-tor", action="store_true",
                    help="stop and mask the distribution's own tor (restored on uninstall)")
     p.add_argument("--purge-old-logs", action="store_true",
-                   help="delete system logs that were written to disk before installing")
+                   help="delete system logs that were written to disk before installing "
+                        "(the default; see [host] old_logs)")
+    p.add_argument("--keep-old-logs", action="store_true",
+                   help="keep system logs written to disk before installing (they hold the "
+                        "history of this machine from before onionlab, your login included)")
     p.add_argument("--public", action="store_true",
                    help="confirm that an existing service with no client keys is public")
     p.add_argument("--allow-weaker", action="store_true",

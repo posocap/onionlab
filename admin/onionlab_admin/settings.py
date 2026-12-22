@@ -20,7 +20,9 @@ DEFAULTS = {
     "host": {"firewall": "yes", "allow_ports": "", "ssh_allow_from": "",
              "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
              "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",
-             "allow_relay_host": "no", "ssh_onion": "no"},
+             "allow_relay_host": "no", "ssh_onion": "no",
+             "old_logs": "purge", "dns": "encrypted",
+             "dns_servers": "9.9.9.9#dns.quad9.net 1.1.1.1#cloudflare-dns.com"},
 }
 
 
@@ -80,6 +82,9 @@ class Settings:
                     "allow_relay_host", "ssh_onion"):
             self._bool("host", key)
         self._bool("app", "proxy_protocol")
+        self.purge_old_logs
+        self.dns
+        self.dns_servers
         self.backend_target
         if self.parser.has_option("host", "ssh_hardening") and \
                 self.parser.get("host", "ssh_hardening").strip().lower() != "yes":
@@ -217,6 +222,54 @@ class Settings:
             except ValueError:
                 raise Fatal("[host] ssh_allow_from: %r is not an IP address or network" % item)
         return nets
+
+    @property
+    def purge_old_logs(self) -> bool:
+        """[host] old_logs: delete the on-disk journal that Storage=volatile
+        has just made obsolete (purge, the default), or leave it (keep).
+        Those files hold the history from before onionlab existed on this
+        machine, the installing login included."""
+        value = self.parser.get("host", "old_logs").strip().lower()
+        if value not in ("purge", "keep"):
+            raise Fatal("[host] old_logs must be purge or keep")
+        return value == "purge"
+
+    @property
+    def dns(self) -> str:
+        """[host] dns: how this machine resolves names.
+        encrypted (default) - DNS over TLS to [host] dns_servers, so the
+                              hosting network sees no query contents;
+        plain               - whatever the image/DHCP configured (visible
+                              to the provider and to its resolver);
+        off                 - no name resolution at all. Only sensible with
+                              an offline bundle: updates go over Tor, which
+                              resolves at the exit, but the clock daemon and
+                              any backend of your own lose name lookups."""
+        value = self.parser.get("host", "dns").strip().lower()
+        if value not in ("encrypted", "plain", "off"):
+            raise Fatal("[host] dns must be encrypted, plain or off")
+        return value
+
+    @property
+    def dns_servers(self) -> list:
+        """Resolvers for [host] dns = encrypted, as systemd-resolved wants
+        them: ADDRESS#HOSTNAME, the hostname being the name in the server's
+        certificate (without it there is nothing to verify)."""
+        import ipaddress
+        servers = []
+        for item in self.parser.get("host", "dns_servers").replace(",", " ").split():
+            address, _, name = item.partition("#")
+            try:
+                ipaddress.ip_address(address)
+            except ValueError:
+                raise Fatal("[host] dns_servers: %r is not an IP address" % address)
+            if not name:
+                raise Fatal("[host] dns_servers: %s needs #HOSTNAME, the name in its "
+                            "certificate (e.g. 9.9.9.9#dns.quad9.net)" % address)
+            servers.append("%s#%s" % (address, name))
+        if not servers and self.dns == "encrypted":
+            raise Fatal("[host] dns = encrypted needs at least one entry in dns_servers")
+        return servers
 
     def host(self, key: str) -> bool:
         return self._bool("host", key)

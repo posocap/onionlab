@@ -23,18 +23,21 @@ def load_wizard():
 BASE = "[app]\nsite = demo\n\n[tor]\nbridges = auto\n\n[host]\nfirewall = yes\n"
 
 
-class DeploymentPrivacyTests(unittest.TestCase):
+class WizardQuestions:
+    """Answers go in as if typed; printed text comes back for checking."""
+
     def setUp(self):
         self.w = load_wizard()
 
-    def run_wizard(self, answers, text=BASE):
+    def run_wizard(self, answers, text=BASE, question=None):
         """Feed ``answers`` to the questions and return the rewritten config."""
+        question = question or self.w.deployment_privacy
         replies = list(answers)
         self.w.input = lambda *a, **k: replies.pop(0)                     # noqa: E731
         out = io.StringIO()
         stdout, sys.stdout = sys.stdout, out
         try:
-            result = self.w.deployment_privacy(text)
+            result = question(text)
         finally:
             sys.stdout = stdout
         self.assertEqual(replies, [], "not every answer was used")
@@ -42,6 +45,9 @@ class DeploymentPrivacyTests(unittest.TestCase):
 
     def value(self, text, section, key):
         return self.w.current(text, section, key)
+
+
+class DeploymentPrivacyTests(WizardQuestions, unittest.TestCase):
 
     def test_default_is_a_random_wait_and_no_ssh_onion(self):
         out, said = self.run_wizard(["", ""])                 # Enter, Enter
@@ -98,6 +104,39 @@ class DeploymentPrivacyTests(unittest.TestCase):
             source = fh.read()
         self.assertLess(source.index("text = deployment_privacy(text)"),
                         source.index("key = choose_identity()"))
+
+
+class ResolutionAndLogsTests(WizardQuestions, unittest.TestCase):
+    """[host] dns and [host] old_logs."""
+
+    def ask(self, answers, text=BASE):
+        return self.run_wizard(answers, text, question=self.w.resolution_and_logs)
+
+    def test_defaults_are_encrypted_dns_and_a_purge(self):
+        out, said = self.ask(["", ""])
+        self.assertEqual(self.value(out, "host", "dns"), "encrypted")
+        self.assertEqual(self.value(out, "host", "old_logs"), "purge")
+        self.assertIn("puts the previous", said)
+
+    def test_plain_and_keep(self):
+        out, said = self.ask(["2", "n"])
+        self.assertEqual(self.value(out, "host", "dns"), "plain")
+        self.assertEqual(self.value(out, "host", "old_logs"), "keep")
+        self.assertNotIn("puts the previous", said)
+
+    def test_off_warns_about_the_bundle(self):
+        out, said = self.ask(["3", "y"])
+        self.assertEqual(self.value(out, "host", "dns"), "off")
+        self.assertIn("offline bundle", said)
+
+    def test_what_it_writes_is_accepted_by_the_server(self):
+        for answers in (["", ""], ["2", "n"], ["3", "y"]):
+            out, _ = self.ask(list(answers))
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read_dict(DEFAULTS)
+            parser.set("host", "dns", self.value(out, "host", "dns"))
+            parser.set("host", "old_logs", self.value(out, "host", "old_logs"))
+            Settings(parser).validate()
 
 
 if __name__ == "__main__":

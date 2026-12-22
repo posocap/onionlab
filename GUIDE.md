@@ -127,6 +127,18 @@ bind it to loopback or a Unix socket only, keep it from making its own outbound
 connections, and strip version banners, or it can undo the anonymity the rest
 of the system provides.
 
+**A second one, about the kernel:** the sandbox's network block
+(`IPAddressDeny=any`) is enforced by systemd through cgroup BPF. It needs
+cgroup v2 and a kernel built with `CONFIG_CGROUP_BPF` (Linux 5.7+; some
+provider and container kernels leave it out, and rootless containers cannot
+use it at all). Where it is missing, systemd accepts the setting and silently
+does not apply it — so onionlab checks: `status` reports
+`the app's network sandbox (IPAddressDeny) is NOT enforced by this kernel`
+rather than pretending. The firewall's egress allow-list, which permits
+outbound traffic only from tor's and the updater's own user ids, covers the
+same ground at the packet level and does not depend on BPF; keep
+`[host] firewall = yes` on any kernel that cannot enforce the first.
+
 ### Captcha
 
 `[captcha] provider =`:
@@ -349,6 +361,43 @@ sudo <instance> status      # shows the administration onion and its client coun
 One caveat with `publish_delay`: both services wait together, so the
 administration onion is not reachable until go-live either. Keep port 22
 open until then.
+
+### Two smaller leaks the install closes
+
+Both are in `[host]`, and `python3 wizard.py` asks for both.
+
+```ini
+[host]
+dns = encrypted
+old_logs = purge
+```
+
+**Name lookups.** Whatever your image or your provider's DHCP configured, a
+server normally resolves names in cleartext to a resolver the provider chose
+or can watch. That tells them which hosts this machine looks up. With
+`dns = encrypted` (the default) every query leaves inside TLS, to a resolver
+whose certificate name is checked, with no cleartext fallback behind your
+back; the network sees that there is DNS traffic and nothing else. Name the
+resolvers in `dns_servers` as `ADDRESS#HOSTNAME` — the hostname is what the
+certificate must match, so an entry without one is refused.
+
+If TLS to those resolvers does not work (port 853 blocked is the usual
+reason), the install does *not* leave the machine unable to resolve: it puts
+the previous resolvers back, says so, and `status` keeps saying so until you
+either fix the resolvers or choose `dns = plain` deliberately. `dns = off`
+turns name resolution off entirely — sound with an offline bundle, since the
+install downloads nothing and updates resolve at the Tor exit, but the clock
+daemon and any backend of your own lose lookups too.
+
+**Logs from before onionlab.** `volatile_logs` keeps new logs in memory, but
+a server that has been up for a while already has a persistent journal on
+disk — often gigabytes of it, holding the machine's history from before
+onionlab existed on it, including the login that installed it. Once logging
+is memory-only those files protect nobody. `old_logs = purge` (the default)
+deletes `/var/log/journal`; `keep` leaves it, and then both the install and
+every `status` run remind you how much is sitting there. `--purge-old-logs`
+and `--keep-old-logs` on `install.sh` override the setting for one run and
+are written back, so the next run agrees with you.
 
 ## 7. Change or replace the site later
 

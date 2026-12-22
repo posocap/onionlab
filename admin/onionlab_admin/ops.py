@@ -222,6 +222,21 @@ def status(args) -> int:
         r.warn("SSH password login is enabled")
     if os.path.exists("/run/reboot-required") or os.path.exists("/var/run/reboot-required"):
         r.warn("a reboot is required to finish installing updates")
+    dns = state.get("dns")
+    if dns == "encrypted":
+        r.ok("name resolution: DNS over TLS only")
+    elif dns == "off":
+        r.ok("name resolution: off")
+    elif dns and dns.startswith("unencrypted"):
+        r.warn("name resolution is in cleartext (%s); the hosting network and its resolver "
+               "see every name this server looks up" % dns.split(": ", 1)[1])
+    elif settings.dns == "plain":
+        r.warn("name resolution is in cleartext by choice ([host] dns = plain)")
+    old_logs = state.get("old_logs_on_disk")
+    if old_logs:
+        r.warn("%d MB of pre-install system logs are still on disk; re-run install.sh with "
+               "--purge-old-logs, or set [host] old_logs = purge"
+               % max(1, old_logs // 1000000))
 
     if not args.quiet:
         print("%d failed, %d warnings" % (r.failures, r.warnings))
