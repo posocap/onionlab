@@ -15,7 +15,7 @@ import sys
 import time
 
 from . import __version__, bridges, hardening, host, identity, offline, tor
-from .common import (SLUG, INSTANCE_MARKER, APP_CONFIG_PATH, HS_DIR, APP_SOCKET, WEB_GROUP, UPDATE_DIR, UPDATE_USER, APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from .common import (SLUG, INSTANCE_MARKER, APP_CONFIG_PATH, HS_DIR, HS_SSH_DIR, SSH_CLIENTS_DIR, APP_SOCKET, WEB_GROUP, UPDATE_DIR, UPDATE_USER, APP_DATA_DIR, APP_USER, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      PACKAGE_DIR, STATE_DIR, TOR_USER, TORRC_PATH, UNIT_APP, UNIT_FIREWALL,
                      UNIT_TOR, TIMER_UPDATE, TIMER_WATCHDOG, OPENRC_PERIODIC, OPENRC_TOR, OPENRC_APP,
                      OPENRC_FIREWALL, Distro, Fatal,
@@ -233,6 +233,34 @@ def _timer_values(state: dict) -> dict:
             "WATCHDOG_EVERY": "%ds" % t["every"], "WATCHDOG_JITTER": "%ds" % t["jitter"]}
 
 
+def _ssh_onion_port(settings: Settings, state: dict) -> int | None:
+    """The loopback SSH port the administration onion forwards to, or None.
+
+    Reaching SSH through its own onion means the hosting provider never sees
+    an SSH login at all, and port 22 need not be open to the internet."""
+    if not settings.host("ssh_onion"):
+        return None
+    ports = sorted(host.ssh_ports())
+    conn = host._ssh_connection()
+    port = conn[1] if conn else (ports[0] if ports else 22)
+    state["ssh_onion_port"] = port
+    return port
+
+
+def _ensure_ssh_onion_client(port: int | None):
+    """The administration onion is always client-authorized. Generate the
+    first client key here if there is none; it is printed once and never
+    kept on the server."""
+    if not port or tor.list_clients(SSH_CLIENTS_DIR):
+        return None
+    public, private = tor.generate_client_keypair()
+    ensure_dir(HS_SSH_DIR, 0o700, TOR_USER)
+    ensure_dir(SSH_CLIENTS_DIR, 0o700, TOR_USER)
+    tor.write_client("admin1", public, SSH_CLIENTS_DIR)
+    ok("administration onion: client authorization key generated")
+    return ("admin1", private)
+
+
 def _schedule_publication(settings: Settings, state: dict) -> bool:
     """Pick (once) when this service goes live and say whether it is still
     being held back. Until then tor makes no network connection at all, so a
@@ -403,7 +431,8 @@ def _bridge_watch(start: float):
 
 
 def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: str,
-                bridge_lines: list, defer_publish: bool = False) -> bool:
+                bridge_lines: list, defer_publish: bool = False,
+                ssh_port: int | None = None) -> bool:
     """Render, write and verify the instance's torrc; True if it changed."""
     pow_mode = settings.pow_mode
     if pow_mode == "yes" and not tor.has_pow(tor_bin):
@@ -414,7 +443,7 @@ def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: st
                              "stdout" if services.kind == "systemd" else "syslog",
                              bridges.torrc_lines(bridge_lines),
                              backend=settings.backend_target,
-                             defer_publish=defer_publish)
+                             defer_publish=defer_publish, ssh_port=ssh_port)
     changed = write_file(TORRC_PATH, torrc, 0o640, "root", TOR_USER)
     tor.verify_torrc(tor_bin, TORRC_PATH)
     return changed
@@ -782,7 +811,7 @@ def install(args) -> int:
     # Did this server already host the service (its key on disk) before now?
     had_identity = os.path.exists(os.path.join(HS_DIR, "hs_ed25519_secret_key"))
     host.selinux_setup(pk, state)
-    tor.prepare_dirs()
+    tor.prepare_dirs(ssh_onion=settings.host("ssh_onion"))
     host.selinux_relabel()          # directories created just now get their labels
     identity_changed = False
     if new_identity and new_identity["address"] != tor.onion_address():
@@ -795,7 +824,10 @@ def install(args) -> int:
     generated = _apply_client_auth_args(args)
     bridge_lines = resolve_bridges(settings, pk, state)
     defer_publish = _schedule_publication(settings, state)
-    torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines, defer_publish)
+    ssh_onion_port = _ssh_onion_port(settings, state)
+    ssh_client = _ensure_ssh_onion_client(ssh_onion_port)
+    torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines, defer_publish,
+                                ssh_onion_port)
     mode = tor.access_mode()
     if tor.list_clients():
         tor.set_access_mode("private")
@@ -811,6 +843,8 @@ def install(args) -> int:
                     "has no client authorization files. If it is meant to be PUBLIC, re-run "
                     "with --public; if private, restore its client files first.")
     tor.verify_clients_loadable(tor_bin)   # fail closed, before anything is published
+    if ssh_onion_port:
+        tor.verify_clients_loadable(tor_bin, HS_SSH_DIR, SSH_CLIENTS_DIR, "private")
     units_changed = _install_units(services, tor_bin, settings.host("auto_updates"),
                                    state.get("firewall") == "applied", state)
     _container_sandbox_compat(services, state)
@@ -954,7 +988,9 @@ def install(args) -> int:
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)
-    _print_summary(address, generated, args.quiet, published=not defer_publish)
+    _print_summary(address, generated, args.quiet, published=not defer_publish,
+                   ssh_onion=(tor.ssh_onion_address() if ssh_onion_port else None),
+                   ssh_client=ssh_client)
     return 0
 
 
@@ -1063,7 +1099,8 @@ def _ensure_openrc_cron(services: Services, state: dict) -> None:
         state["enabled_crond"] = True
 
 
-def _print_summary(address: str, generated, quiet: bool, published: bool = True) -> None:
+def _print_summary(address: str, generated, quiet: bool, published: bool = True,
+                   ssh_onion: str | None = None, ssh_client=None) -> None:
     if quiet:
         print("http://%s" % address)
         if generated:
@@ -1079,6 +1116,20 @@ def _print_summary(address: str, generated, quiet: bool, published: bool = True)
     print("  Client auth   : sudo %s client-auth --help" % SLUG)
     print("  Uninstall     : sudo %s uninstall" % SLUG)
     print("  (the command above is your instance name; write it down)")
+    if ssh_onion:
+        print()
+        print("  SSH over Tor  : ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:9050 %%h %%p' "
+              "USER@%s" % ssh_onion)
+        print("                  (the provider then sees no SSH login at all; port 22 can")
+        print("                   be closed once you have logged in this way)")
+    if ssh_client:
+        name, private = ssh_client
+        print()
+        print("  The administration onion answers only a client that holds this key")
+        print("  (shown once; it is NOT stored on this server). Put it in your tor's")
+        print("  ClientOnionAuthDir as %s.auth_private:" % name)
+        print()
+        print("    %s:descriptor:x25519:%s" % ((ssh_onion or "")[:-6], private))
     if generated:
         name, private = generated
         print()

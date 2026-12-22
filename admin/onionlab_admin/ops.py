@@ -12,7 +12,7 @@ import sys
 import time
 
 from . import bridges, host, identity, offline, tor, torclient
-from .common import (SLUG, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from .common import (SLUG, HS_SSH_DIR, SSH_CLIENTS_DIR, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
                      TOR_RUN_DIR, TORRC_PATH, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
@@ -146,6 +146,21 @@ def status(args) -> int:
         r.fail("tor control: %s" % exc)
     if address:
         r.note("address: http://%s" % address)
+    if settings.host("ssh_onion"):
+        ssh_onion = tor.ssh_onion_address()
+        clients = tor.list_clients(SSH_CLIENTS_DIR)
+        problems = tor.client_file_problems(SSH_CLIENTS_DIR)
+        if not ssh_onion:
+            r.fail("[host] ssh_onion is on but the administration onion has no address yet")
+        elif problems or not clients:
+            r.fail("administration onion %s has no usable client key (%s): it would answer "
+                   "anyone with the address" % (ssh_onion, "; ".join(problems) or "none left"))
+        else:
+            r.ok("SSH reachable over Tor at %s (%d authorized client key(s))"
+                 % (ssh_onion, len(clients)))
+    elif tor.ssh_onion_address():
+        r.warn("an administration (SSH) onion exists on disk but [host] ssh_onion is off; "
+               "re-run install.sh to take it out of tor's configuration")
     ssl = tor.openssl_version()
     if tor.pq_link_tls():
         r.ok("post-quantum (X25519+ML-KEM-768) TLS to relays available (OpenSSL %s)"

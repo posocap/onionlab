@@ -309,6 +309,45 @@ over Tor, and `ssh_allow_from` (below) cannot be narrowed to a home
 address once you connect from exit nodes — leave it empty, or list nothing
 you cannot reach.
 
+### SSH with no port on the internet at all
+
+```ini
+[host]
+ssh_onion = yes
+```
+
+The server then gets a **second** onion address — its own key, sharing
+nothing with the site — whose only port forwards to sshd on loopback. It
+always requires a client key, which the install prints once:
+
+```
+  SSH over Tor  : ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:9050 %h %p' root@<addr>.onion
+
+    <addr-without-.onion>:descriptor:x25519:<private key>
+```
+
+Put that line in your tor's `ClientOnionAuthDir` as `admin1.auth_private`
+(Tor Browser: `~/.tor-browser/.../TorBrowser/Data/Tor/onion-auth/`; a
+system tor: `/var/lib/tor/onion_auth/`), then log in with the command
+above. Without that key the address answers nobody: it cannot even be
+probed.
+
+Now the hosting provider sees no SSH login at all — only Tor traffic, and
+with `bridges` not even that.
+
+onionlab does **not** close port 22 for you: being locked out of a remote
+server is worse than an open port. Once a login over the onion works,
+close it yourself — in the provider's own firewall, or by setting
+`ssh_allow_from` to a network you keep for emergencies. Check with:
+
+```sh
+sudo <instance> status      # shows the administration onion and its client count
+```
+
+One caveat with `publish_delay`: both services wait together, so the
+administration onion is not reachable until go-live either. Keep port 22
+open until then.
+
 ## 7. Change or replace the site later
 
 Any change, small or large, works the same way:

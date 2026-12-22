@@ -20,7 +20,7 @@ DEFAULTS = {
     "host": {"firewall": "yes", "allow_ports": "", "ssh_allow_from": "",
              "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
              "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",
-             "allow_relay_host": "no"},
+             "allow_relay_host": "no", "ssh_onion": "no"},
 }
 
 
@@ -77,7 +77,7 @@ class Settings:
         self.max_streams
         for key in ("firewall", "auto_updates", "updates_via_tor", "kernel_hardening",
                     "volatile_logs", "time_sync", "tor_repo",
-                    "allow_relay_host"):
+                    "allow_relay_host", "ssh_onion"):
             self._bool("host", key)
         self._bool("app", "proxy_protocol")
         self.backend_target
