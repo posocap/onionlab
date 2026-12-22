@@ -18,8 +18,9 @@ import subprocess
 import tempfile
 import threading
 
-from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, TOR_DATA_DIR,
-                     TOR_USER, Fatal, chown_tree, ensure_dir, gid, run, uid, which, write_file)
+from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, HS_SSH_DIR,
+                     SSH_CLIENTS_DIR, TORRC_PATH, TOR_DATA_DIR, TOR_USER, Fatal, chown_tree,
+                     ensure_dir, gid, run, uid, which, write_file)
 
 MIN_TOR = (0, 4, 8)          # PoW defenses, vanguards-lite, current HS v3 code
 CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -72,8 +73,14 @@ def has_systemd_notify(binary: str | None = None) -> bool:
     return "libsystemd" in out
 
 
+DEFER_LINE = "DisableNetwork 1"
+DEFER_COMMENT = ("# Publication is deferred (see [tor] publish_delay): this tor makes no "
+                 "network\n# connection at all until the service goes live.")
+
+
 def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
-                 log_target: str, extra_lines=(), backend: str | None = None) -> str:
+                 log_target: str, extra_lines=(), backend: str | None = None,
+                 defer_publish: bool = False, ssh_port: int | None = None) -> str:
     lines = [
         "# Generated automatically. Do not edit: change the config and re-run install.sh.",
         "# This instance only hosts the onion service; it carries no client traffic.",
@@ -86,6 +93,12 @@ def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
         "SafeLogging 1",
         "AvoidDiskWrites 1",
         "",
+    ]
+    if defer_publish:
+        # tor still creates the service key and its address, but contacts
+        # nothing: no guard, no directory, no descriptor upload.
+        lines += [DEFER_COMMENT, DEFER_LINE, ""]
+    lines += [
         "HiddenServiceDir %s" % HS_DIR,
         # A Unix socket only tor may open: no TCP port for local users to reach.
         "HiddenServicePort 80 %s" % (backend or ("unix:" + APP_SOCKET)),
@@ -103,8 +116,48 @@ def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
         # Tell the app which rendezvous circuit a connection belongs to (PROXY
         # protocol v1), enabling per-circuit rate limits in the app.
         lines.append("HiddenServiceExportCircuitID haproxy")
+    if ssh_port:
+        # A second, separate onion whose only port reaches sshd on loopback.
+        # Its key is its own: it shares nothing with the site's address, and
+        # it is useless to anyone without an authorized client key.
+        lines += [
+            "",
+            "# Administration only: SSH over Tor ([host] ssh_onion). Client",
+            "# authorization is required, so this address answers nobody else.",
+            "HiddenServiceDir %s" % HS_SSH_DIR,
+            "HiddenServicePort 22 127.0.0.1:%d" % ssh_port,
+            "HiddenServiceMaxStreams 8",
+            "HiddenServiceMaxStreamsCloseCircuit 1",
+            "HiddenServiceEnableIntroDoSDefense 1",
+        ]
     lines.extend(extra_lines)
     return "\n".join(lines) + "\n"
+
+
+def publication_deferred(path: str = TORRC_PATH) -> bool:
+    """True while the installed torrc holds the service back from the network."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return any(line.strip() == DEFER_LINE for line in fh)
+    except OSError:
+        return False
+
+
+def allow_network(path: str = TORRC_PATH) -> bool:
+    """Take the deferral out of the installed torrc. True if it changed."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    keep = [l for l in text.splitlines()
+            if l.strip() != DEFER_LINE and l.strip() not in DEFER_COMMENT.splitlines()]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    new = "\n".join(keep) + "\n"
+    if new == text:
+        return False
+    return write_file(path, new, 0o640, "root", TOR_USER)
 
 
 def verify_torrc(binary: str, torrc_path: str) -> None:
@@ -113,6 +166,15 @@ def verify_torrc(binary: str, torrc_path: str) -> None:
     if proc.returncode != 0:
         detail = "\n    ".join((proc.stdout + proc.stderr).strip().splitlines()[-8:])
         raise Fatal("tor rejected the generated configuration:\n    " + detail)
+
+
+def ssh_onion_address() -> str | None:
+    """The address of the administration (SSH) onion, if there is one."""
+    try:
+        with open(os.path.join(HS_SSH_DIR, "hostname"), encoding="ascii") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
 
 
 def onion_address() -> str | None:
@@ -124,13 +186,16 @@ def onion_address() -> str | None:
         return None
 
 
-def prepare_dirs() -> None:
+def prepare_dirs(ssh_onion: bool = False) -> None:
     """Pre-create the data and HS dirs so client authorization can be in place
     *before* tor's first start: the service is then never published without
     it, not even briefly."""
     ensure_dir(TOR_DATA_DIR, 0o700, TOR_USER)
     ensure_dir(HS_DIR, 0o700, TOR_USER)
     ensure_dir(CLIENTS_DIR, 0o700, TOR_USER)
+    if ssh_onion:
+        ensure_dir(HS_SSH_DIR, 0o700, TOR_USER)
+        ensure_dir(SSH_CLIENTS_DIR, 0o700, TOR_USER)
     chown_tree(TOR_DATA_DIR, TOR_USER)   # data kept by a previous uninstall is root-owned
 
 
@@ -165,17 +230,18 @@ def normalize_client_key(text: str) -> str:
     return key
 
 
-def _scan_clients():
+def _scan_clients(directory: str | None = None):
     """Return ({name: key} for valid client files, [problem descriptions])."""
+    directory = directory or CLIENTS_DIR
     clients, problems = {}, []
-    if not os.path.isdir(CLIENTS_DIR):
+    if not os.path.isdir(directory):
         return clients, problems
-    for name in sorted(os.listdir(CLIENTS_DIR)):
+    for name in sorted(os.listdir(directory)):
         if not name.endswith(".auth"):
             continue
         stem = name[:-5]
         try:
-            with open(os.path.join(CLIENTS_DIR, name), encoding="ascii") as fh:
+            with open(os.path.join(directory, name), encoding="ascii") as fh:
                 text = fh.read().strip()
         except (OSError, UnicodeDecodeError) as exc:
             problems.append("%s: unreadable (%s)" % (name, exc.__class__.__name__))
@@ -190,25 +256,26 @@ def _scan_clients():
     return clients, problems
 
 
-def list_clients() -> dict:
+def list_clients(directory: str | None = None) -> dict:
     """Valid client-auth files only (malformed or unreadable ones are left out)."""
-    return _scan_clients()[0]
+    return _scan_clients(directory)[0]
 
 
-def client_file_problems() -> list:
+def client_file_problems(directory: str | None = None) -> list:
     """Client-auth files that tor would refuse or that cannot be read."""
-    return _scan_clients()[1]
+    return _scan_clients(directory)[1]
 
 
-def write_client(name: str, public_key: str) -> None:
+def write_client(name: str, public_key: str, directory: str | None = None) -> None:
+    directory = directory or CLIENTS_DIR
     if not CLIENT_NAME_RE.match(name):
         raise Fatal("client name must be 1-32 characters of letters, digits, '-' or '_'")
     key = normalize_client_key(public_key)
-    for other, existing in list_clients().items():
+    for other, existing in list_clients(directory).items():
         if existing == key and other != name:
             raise Fatal("that key is already authorized as client %r" % other)
-    ensure_dir(CLIENTS_DIR, 0o700, TOR_USER)
-    write_file(os.path.join(CLIENTS_DIR, name + ".auth"), "descriptor:x25519:%s\n" % key,
+    ensure_dir(directory, 0o700, TOR_USER)
+    write_file(os.path.join(directory, name + ".auth"), "descriptor:x25519:%s\n" % key,
                0o600, TOR_USER, TOR_USER)
 
 
@@ -239,7 +306,8 @@ def set_access_mode(mode: str) -> None:
     write_file(ACCESS_MODE_PATH, mode + "\n", 0o640, "root", TOR_USER)
 
 
-def verify_clients_loadable(binary: str) -> None:
+def verify_clients_loadable(binary: str, hs_dir: str | None = None,
+                            clients_dir: str | None = None, mode: str | None = None) -> None:
     """Prove that tor accepts *every* authorized_clients file, as they are.
 
     tor skips unreadable or malformed client files with only a warning and
@@ -254,9 +322,10 @@ def verify_clients_loadable(binary: str) -> None:
     every start and reload (ExecStartPre/ExecReload), so the real tor never
     loads a set of files this check has not accepted.
     """
-    expected = sorted(n for n in os.listdir(CLIENTS_DIR) if n.endswith(".auth")) \
-        if os.path.isdir(CLIENTS_DIR) else []
-    mode = access_mode()
+    hs_dir, clients_dir = hs_dir or HS_DIR, clients_dir or CLIENTS_DIR
+    expected = sorted(n for n in os.listdir(clients_dir) if n.endswith(".auth")) \
+        if os.path.isdir(clients_dir) else []
+    mode = mode or access_mode()
     if mode is None:
         raise Fatal("the service's access mode (%s) is missing or invalid; refusing to "
                     "publish (re-run install.sh to set it)" % ACCESS_MODE_PATH)
@@ -279,7 +348,7 @@ def verify_clients_loadable(binary: str) -> None:
         proc = subprocess.Popen(
             [binary, "--defaults-torrc", "/dev/null", "--ignore-missing-torrc", "-f", "/nonexistent",
              "--DataDirectory", data, "--SocksPort", "0", "--DisableNetwork", "1",
-             "--HiddenServiceDir", HS_DIR, "--HiddenServicePort", "80 127.0.0.1:9",
+             "--HiddenServiceDir", hs_dir, "--HiddenServicePort", "80 127.0.0.1:9",
              "--Log", "info stdout"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd="/", **extra)
         loaded, problems = set(), []
@@ -315,6 +384,8 @@ def main_verify() -> None:
     import sys
     try:
         verify_clients_loadable(sys.argv[1])
+        if os.path.isdir(HS_SSH_DIR):
+            verify_clients_loadable(sys.argv[1], HS_SSH_DIR, SSH_CLIENTS_DIR, "private")
     except Fatal as exc:
         sys.stderr.write("client authorization check failed: %s\n" % exc)
         sys.exit(1)

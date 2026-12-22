@@ -249,6 +249,8 @@ def interactive() -> int:
             lines.append(line)
         text = set_value(text, "tor", "bridge_lines", "\n    ".join([""] + lines))
 
+    text = deployment_privacy(text)
+
     key = choose_identity()
     if key is not None:
         text = set_value(text, "tor", "identity", key)
@@ -285,6 +287,47 @@ def interactive() -> int:
           "  sudo ./install.sh")
     return 0
 
+
+# ------------------------------------------------- keeping the login and the onion apart
+
+def deployment_privacy(text: str) -> str:
+    """Ask how to keep the deployment SSH session from pointing at the onion."""
+    print("\nKeeping your login and your onion apart:")
+    print("  Anyone watching the hidden service directories sees the minute your service\n"
+          "  first appears; your hosting provider sees the minute you logged in. The same\n"
+          "  minute ties the two together. A delay breaks that link.")
+    delay = choose("  Wait before publishing the service?", [
+        ("random", "a random wait between 1 and 24 hours - recommended"),
+        ("fixed", "a wait you choose (e.g. 6h, 90m, 2d)"),
+        ("range", "a random wait inside a window you choose"),
+        ("no", "publish as soon as install finishes"),
+    ])
+    if delay == 1:
+        text = set_value(text, "tor", "publish_delay", "random")
+    elif delay == 2:
+        text = set_value(text, "tor", "publish_delay",
+                         ask("  How long (e.g. 30m, 6h, 2d)", "6h"))
+    elif delay == 3:
+        low = ask("  Earliest (e.g. 1h)", "1h")
+        high = ask("  Latest (e.g. 24h)", "24h")
+        text = set_value(text, "tor", "publish_delay", "random %s-%s" % (low, high))
+    else:
+        text = set_value(text, "tor", "publish_delay", "no")
+    if delay != 4:
+        print("  The address is reserved at install time and printed then; until it goes live\n"
+              "  the server makes no Tor connection at all. Log out once install finishes.")
+
+    print("\n  SSH can also be reached over an onion service of its own, so the provider\n"
+          "  never sees your address. Port 22 is left exactly as it is: you close it\n"
+          "  yourself, later, once you have checked the onion works.")
+    if yes("  Give SSH its own onion service?", False):
+        text = set_value(text, "host", "ssh_onion", "yes")
+        if delay != 4:
+            print("  Note: the wait above holds BOTH services, so keep port 22 reachable\n"
+                  "  until the service goes live.")
+    else:
+        text = set_value(text, "host", "ssh_onion", "no")
+    return text
 
 # ---------------------------------------------------------------- captcha / sign-in
 

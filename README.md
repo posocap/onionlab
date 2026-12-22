@@ -50,6 +50,12 @@ It supports Debian/Ubuntu and Fedora/Rocky.
 - **Tor hardened against abuse and blocking.** Proof-of-work DoS defense,
   per-circuit rate limiting, and bridges with automatic failover (so the
   provider doesn't even see Tor).
+- **Nothing links your login to the service.** `publish_delay` holds a new
+  service back for a fixed or random time: tor creates the address but makes no
+  network connection at all until then, so the session that set the service up
+  and the moment the onion appeared are hours apart. `ssh_onion` puts SSH behind
+  its own client-authorized onion, so the provider sees no login at all and
+  port 22 need not face the internet.
 - **Real host hardening.** Key-only SSH, an inbound default-deny firewall with
   an egress allow-list, kernel and crash-dump hardening, volatile logs, no
   LLMNR/mDNS, and SELinux left enforcing (Tor runs confined in its own domain).

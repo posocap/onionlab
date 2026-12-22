@@ -12,7 +12,7 @@ import sys
 import time
 
 from . import bridges, host, identity, offline, tor, torclient
-from .common import (SLUG, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
+from .common import (SLUG, HS_SSH_DIR, SSH_CLIENTS_DIR, UNIT_UPDATE, UNIT_WATCHDOG, WEB_GROUP, SSHD_DROPIN as SSHD_DROPIN_PATH, exclusive, UPDATE_DIR, APP_DATA_DIR, CLI_PATH, CONFIG_PATH, ETC_DIR, LIB_DIR, LOG_DIR,
                      OPENRC_PERIODIC, OPENRC_SERVICES, STATE_DIR, SYSTEMD_UNITS, TOR_DATA_DIR,
                      TOR_RUN_DIR, TORRC_PATH, UNIT_APP, UNIT_FIREWALL, UNIT_TOR,
                      TIMER_UPDATE, TIMER_WATCHDOG, WATCHDOG_STATE_PATH, Distro, Fatal, Output,
@@ -95,6 +95,21 @@ def status(args) -> int:
 
     # tor, via the local control socket only
     address = tor.onion_address()
+    deferred = tor.publication_deferred()
+    if deferred:
+        due = state.get("publish_at")
+        if isinstance(due, (int, float)):
+            from .install import _human_delay
+            left = due - time.time()
+            if left > 0:
+                r.ok("NOT published yet: goes live %s (%s from now)"
+                     % (time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(due)),
+                        _human_delay(left)))
+            else:
+                r.ok("NOT published yet: due now; the watchdog publishes it within minutes "
+                     "(or run: %s publish)" % CLI_PATH)
+        else:
+            r.warn("NOT published yet and no go-live time recorded; run: %s publish" % CLI_PATH)
     try:
         with TorControl() as ctl:
             running = ctl.version()
@@ -104,10 +119,19 @@ def status(args) -> int:
             else:
                 r.ok("tor version %s" % running)
             progress, summary = ctl.bootstrap_progress()
-            (r.ok if progress == 100 else r.fail)("bootstrap %d%% (%s)" % (progress, summary))
+            if deferred:
+                r.ok("tor is off the network until this service goes live "
+                     "(bootstrap %d%%, by design)" % progress)
+            else:
+                (r.ok if progress == 100 else r.fail)("bootstrap %d%% (%s)" % (progress, summary))
             circuit = ctl.getinfo("status/circuit-established").get("status/circuit-established")
-            (r.ok if circuit == "1" else r.fail)("circuits " + ("established" if circuit == "1" else "not established"))
-            if address and ctl.has_descriptor(address):
+            if deferred:
+                r.ok("no circuits yet (nothing is published yet)")
+            else:
+                (r.ok if circuit == "1" else r.fail)("circuits " + ("established" if circuit == "1" else "not established"))
+            if deferred:
+                pass
+            elif address and ctl.has_descriptor(address):
                 r.ok("onion service descriptor built and published")
             else:
                 r.fail("no onion service descriptor")
@@ -122,6 +146,21 @@ def status(args) -> int:
         r.fail("tor control: %s" % exc)
     if address:
         r.note("address: http://%s" % address)
+    if settings.host("ssh_onion"):
+        ssh_onion = tor.ssh_onion_address()
+        clients = tor.list_clients(SSH_CLIENTS_DIR)
+        problems = tor.client_file_problems(SSH_CLIENTS_DIR)
+        if not ssh_onion:
+            r.fail("[host] ssh_onion is on but the administration onion has no address yet")
+        elif problems or not clients:
+            r.fail("administration onion %s has no usable client key (%s): it would answer "
+                   "anyone with the address" % (ssh_onion, "; ".join(problems) or "none left"))
+        else:
+            r.ok("SSH reachable over Tor at %s (%d authorized client key(s))"
+                 % (ssh_onion, len(clients)))
+    elif tor.ssh_onion_address():
+        r.warn("an administration (SSH) onion exists on disk but [host] ssh_onion is off; "
+               "re-run install.sh to take it out of tor's configuration")
     ssl = tor.openssl_version()
     if tor.pq_link_tls():
         r.ok("post-quantum (X25519+ML-KEM-768) TLS to relays available (OpenSSL %s)"
@@ -280,8 +319,29 @@ def _check_services(args, services, settings, state, wd, now, problems, tor_unit
         wd["last_tor_restart"] = now
         wd.pop("stuck_since", None)
 
+    # tor held back until its go-live time: publish when due, and never
+    # treat "not bootstrapped" as a fault before then.
+    deferred = tor.publication_deferred()
+    if deferred:
+        if not services.is_active(tor_unit):
+            if args.heal:
+                restart_tor("tor was not running")
+            if not services.is_active(tor_unit):
+                problems.append("tor not running")
+        elif publish_due(state, now):
+            if args.heal:
+                try:
+                    go_live(services, state)
+                    deferred = False
+                except (Fatal, ControlError) as exc:
+                    problems.append("could not publish the onion service: %s" % exc)
+            else:
+                problems.append("onion service is due to be published")
+
     # tor
-    if not services.is_active(tor_unit):
+    if deferred:
+        pass                        # off the network on purpose: nothing to judge
+    elif not services.is_active(tor_unit):
         if args.heal:
             restart_tor("tor was not running")
         if not services.is_active(tor_unit):
@@ -353,6 +413,60 @@ def _refresh_bridges(settings, services, state) -> bool:
     except (Fatal, OSError) as exc:
         warn("could not switch bridges: %s" % exc)
         return False
+
+
+# ======================================================================= publishing
+
+def publish_due(state: dict, now: float | None = None) -> bool:
+    """True when a held-back service has reached its go-live time."""
+    at = state.get("publish_at")
+    if not isinstance(at, (int, float)):
+        return True             # held back with no time recorded: do not sit on it
+    return (now if now is not None else time.time()) >= at
+
+
+def go_live(services: Services, state: dict) -> str:
+    """Let tor onto the network and wait for the descriptor to be published."""
+    if not tor.publication_deferred():
+        raise Fatal("this service is not being held back; nothing to publish")
+    tor.allow_network()
+    unit = _unit(services, UNIT_TOR)
+    info("letting tor onto the network (first start downloads the consensus)")
+    services.restart(unit)
+    deadline = time.monotonic() + 900
+    address = None
+    for _ in range(60):
+        address = tor.onion_address()
+        if address:
+            break
+        time.sleep(1)
+    if not address:
+        raise Fatal("tor has no onion address")
+    if not wait_published(address, deadline):
+        raise Fatal("tor did not publish %s within 15 minutes" % address)
+    state["published"] = True
+    state.pop("publish_at", None)
+    save_state(state)
+    ok("onion service published: %s" % address)
+    return address
+
+
+def publish(args) -> int:
+    _require_root()
+    state = load_state()
+    _require_installed(state)
+    if not tor.publication_deferred():
+        ok("already published: http://%s" % (tor.onion_address() or "?"))
+        return 0
+    due = state.get("publish_at")
+    if isinstance(due, (int, float)) and time.time() < due and not args.now:
+        from .install import _human_delay
+        raise Fatal("this service is set to go live %s (%s from now). Run with --now to "
+                    "publish it immediately."
+                    % (time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(due)),
+                       _human_delay(due - time.time())))
+    go_live(Services(), state)
+    return 0
 
 
 # ======================================================================= client auth

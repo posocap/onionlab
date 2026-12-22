@@ -9,6 +9,9 @@
 #   tests/integration/run.sh arch              Arch Linux
 #   tests/integration/run.sh alpine            Alpine Linux (OpenRC)
 #
+# E2E=publish-delay tests a held-back install ([tor] publish_delay plus
+# [host] ssh_onion); that path needs no Tor network at all.
+#
 # Needs: podman (rootless is fine) and Internet access (tor bootstraps for real).
 set -eu
 
@@ -81,4 +84,4 @@ done
 # Rootless containers cannot apply every sandbox option.
 EXTRA_INSTALL_ARGS="--allow-weaker ${EXTRA_INSTALL_ARGS:-}"
 podman exec -e EXTRA_INSTALL_ARGS="${EXTRA_INSTALL_ARGS:-}" -e BUNDLE_PUBKEY="$BUNDLE_PUBKEY" \
-  "$NAME" sh /src/tests/integration/e2e.sh
+  "$NAME" sh "/src/tests/integration/e2e${E2E:+-$E2E}.sh"

@@ -256,6 +256,100 @@ question). It prints your address at the end. Open it in Tor Browser.
 If it stops, the message says why and what to do. Flags that accept a
 weaker setup on purpose are listed in [README.md](README.md).
 
+### Do not let your login and your onion appear at the same moment
+
+Someone watching the hosting network sees when you logged in; someone
+watching the onion directories sees when a new service appeared. If both
+happen within the same minute, the two halves point at each other.
+
+Two settings keep them apart. `python3 wizard.py` asks for both, so you
+need not edit anything by hand; this is what it writes into
+`config/onionlab.ini`:
+
+```ini
+[tor]
+publish_delay = random 1h-24h
+```
+
+The install then stops short of publishing: tor creates the service key and
+its address, and makes **no network connection at all** — no guard, no
+directory fetch, no descriptor — until the go-live time it picked. Log out
+when the install finishes; the watchdog publishes the service later, with
+nobody connected.
+
+```sh
+sudo <instance> status      # shows the go-live time while it waits
+sudo <instance> publish --now   # go live early, if you change your mind
+```
+
+A fixed `publish_delay = 6h` works too. Re-running `install.sh` while the
+service waits keeps the same go-live time, and a service that is already
+live is never pulled back off the network.
+
+### Connect over Tor, so the provider never sees your address
+
+The install and every later login can run through Tor. Nothing on the
+server has to change: start Tor on your own machine (Tor Browser is enough)
+and send SSH through its SOCKS port.
+
+```sh
+# ~/.ssh/config on your computer
+Host myserver
+    HostName 198.51.100.10
+    User root
+    ProxyCommand nc -X 5 -x 127.0.0.1:9050 %h %p
+    # Tor Browser listens on 9150 instead of 9050.
+```
+
+Then `ssh myserver`, `rsync -a ./ myserver:onionlab/` and
+`wizard.py bundle` all go through Tor. Your hosting provider sees a login
+from a Tor exit node instead of from your home or office, and your own
+network sees Tor traffic rather than a connection to this server.
+
+Two things to know: the provider can still tell that *someone* logged in
+over Tor, and `ssh_allow_from` (below) cannot be narrowed to a home
+address once you connect from exit nodes — leave it empty, or list nothing
+you cannot reach.
+
+### SSH with no port on the internet at all
+
+```ini
+[host]
+ssh_onion = yes
+```
+
+The server then gets a **second** onion address — its own key, sharing
+nothing with the site — whose only port forwards to sshd on loopback. It
+always requires a client key, which the install prints once:
+
+```
+  SSH over Tor  : ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:9050 %h %p' root@<addr>.onion
+
+    <addr-without-.onion>:descriptor:x25519:<private key>
+```
+
+Put that line in your tor's `ClientOnionAuthDir` as `admin1.auth_private`
+(Tor Browser: `~/.tor-browser/.../TorBrowser/Data/Tor/onion-auth/`; a
+system tor: `/var/lib/tor/onion_auth/`), then log in with the command
+above. Without that key the address answers nobody: it cannot even be
+probed.
+
+Now the hosting provider sees no SSH login at all — only Tor traffic, and
+with `bridges` not even that.
+
+onionlab does **not** close port 22 for you: being locked out of a remote
+server is worse than an open port. Once a login over the onion works,
+close it yourself — in the provider's own firewall, or by setting
+`ssh_allow_from` to a network you keep for emergencies. Check with:
+
+```sh
+sudo <instance> status      # shows the administration onion and its client count
+```
+
+One caveat with `publish_delay`: both services wait together, so the
+administration onion is not reachable until go-live either. Keep port 22
+open until then.
+
 ## 7. Change or replace the site later
 
 Any change, small or large, works the same way:
