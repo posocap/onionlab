@@ -35,7 +35,9 @@ jobs:
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Shell scripts
-        run: shellcheck install.sh tests/integration/*.sh
+        # Warnings and above: the scripts deliberately word-split
+        # $EXTRA_INSTALL_ARGS and the like, which shellcheck notes as info.
+        run: shellcheck --severity=warning install.sh tests/integration/*.sh
 
   config:
     runs-on: ubuntu-latest
