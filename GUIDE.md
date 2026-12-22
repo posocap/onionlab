@@ -262,7 +262,9 @@ Someone watching the hosting network sees when you logged in; someone
 watching the onion directories sees when a new service appeared. If both
 happen within the same minute, the two halves point at each other.
 
-Two settings in `config/onionlab.ini` keep them apart:
+Two settings keep them apart. `python3 wizard.py` asks for both, so you
+need not edit anything by hand; this is what it writes into
+`config/onionlab.ini`:
 
 ```ini
 [tor]
