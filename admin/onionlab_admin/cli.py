@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("address", help="print the onion address")
 
+    p = sub.add_parser("publish", help="publish a service that is being held back "
+                                       "(see [tor] publish_delay)")
+    p.add_argument("--now", action="store_true",
+                   help="publish before the scheduled go-live time")
+
     p = sub.add_parser("client-auth", help="manage client authorization (private service)")
     csub = p.add_subparsers(dest="action", metavar="ACTION")
     csub.required = True
@@ -101,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Commands that change the system take one lock, so install, update,
 # watchdog repairs, key changes and uninstall never run at the same time.
-MUTATING = ("install", "check", "client-auth", "update", "identity", "uninstall")
+MUTATING = ("install", "check", "client-auth", "update", "identity", "uninstall", "publish")
 
 
 def main(argv=None) -> int:
@@ -117,6 +122,7 @@ def main(argv=None) -> int:
     handlers = {
         "install": install.install, "status": ops.status, "check": ops.check,
         "address": ops.address, "client-auth": ops.client_auth, "update": ops.update,
+        "publish": ops.publish,
         "identity": ops.identity_cmd,
         "uninstall": ops.uninstall,
     }

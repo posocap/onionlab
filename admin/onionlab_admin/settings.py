@@ -16,12 +16,23 @@ from .common import APP_SOCKET, Fatal
 DEFAULTS = {
     "app": {"port": "8085", "proxy_protocol": "yes"},
     "tor": {"pow": "auto", "max_streams": "32", "bridges": "auto", "bridge_lines": "",
-            "identity": ""},
+            "identity": "", "publish_delay": "no"},
     "host": {"firewall": "yes", "allow_ports": "", "ssh_allow_from": "",
              "auto_updates": "yes", "updates_via_tor": "yes", "kernel_hardening": "yes",
              "volatile_logs": "yes", "time_sync": "yes", "tor_repo": "yes",
              "allow_relay_host": "no"},
 }
+
+
+_DURATION_RE = re.compile(r"^(\d+)\s*([smhd])$")
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _duration(text: str, where: str) -> int:
+    match = _DURATION_RE.match(text.strip())
+    if not match:
+        raise Fatal("%s: %r is not a duration like 30m, 6h or 2d" % (where, text))
+    return int(match.group(1)) * _UNIT_SECONDS[match.group(2)]
 
 
 class Settings:
@@ -87,6 +98,7 @@ class Settings:
                 raise Fatal("unknown setting(s) in [%s]: %s" % (section, ", ".join(unknown)))
         if self.parser.get("tor", "pow").lower() not in ("auto", "yes", "no"):
             raise Fatal("[tor] pow must be auto, yes or no")
+        self.publish_delay
         if self.bridges_mode not in ("none", "auto", "manual"):
             raise Fatal("[tor] bridges must be none, auto or manual")
         if self.bridges_mode == "manual":
@@ -146,6 +158,35 @@ class Settings:
     @property
     def pow_mode(self) -> str:
         return self.parser.get("tor", "pow").lower()
+
+    @property
+    def publish_delay(self) -> tuple | None:
+        """How long after the install the onion service is published:
+        ``(low, high)`` seconds to pick from, or None to publish at once.
+
+        Until it is published this server makes no Tor connection at all, so
+        the moment someone logged in to set the service up cannot be matched
+        with the moment the service appeared."""
+        raw = self.parser.get("tor", "publish_delay", fallback="no").strip().lower()
+        if raw in ("", "no", "off", "none", "0"):
+            return None
+        rest = raw[len("random"):].strip() if raw.startswith("random") else raw
+        if not rest:
+            rest = "1h-24h"                       # bare "random"
+        parts = [p for p in rest.replace("-", " ").replace(",", " ").split() if p]
+        if len(parts) not in (1, 2):
+            raise Fatal("[tor] publish_delay must be 'no', a delay like '6h', or a range "
+                        "like 'random 1h-24h' (got %r)" % raw)
+        bounds = [_duration(part, "[tor] publish_delay") for part in parts]
+        low, high = (bounds * 2)[:2]
+        if low > high:
+            raise Fatal("[tor] publish_delay: the range starts after it ends (%r)" % raw)
+        if high > 30 * 86400:
+            raise Fatal("[tor] publish_delay: at most 30d (got %r)" % raw)
+        if low < 60:
+            raise Fatal("[tor] publish_delay: at least 60s, or 'no' to publish at once "
+                        "(got %r)" % raw)
+        return (low, high)
 
     @property
     def bridges_mode(self) -> str:

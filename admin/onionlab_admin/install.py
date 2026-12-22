@@ -233,6 +233,26 @@ def _timer_values(state: dict) -> dict:
             "WATCHDOG_EVERY": "%ds" % t["every"], "WATCHDOG_JITTER": "%ds" % t["jitter"]}
 
 
+def _schedule_publication(settings: Settings, state: dict) -> bool:
+    """Pick (once) when this service goes live and say whether it is still
+    being held back. Until then tor makes no network connection at all, so a
+    watcher cannot line the service's appearance up with the session that set
+    it up. The watchdog publishes when the time comes."""
+    if state.get("published"):
+        return False                       # already live: never pull it back
+    window = settings.publish_delay
+    if not window:
+        state.pop("publish_at", None)
+        return False
+    at = state.get("publish_at")
+    if not isinstance(at, (int, float)) or at <= 0:
+        low, high = window
+        at = time.time() + (low if low == high
+                            else secrets.SystemRandom().randrange(low, high + 1))
+        state["publish_at"] = at
+    return time.time() < at
+
+
 def _install_units(services: Services, tor_bin: str, auto_updates: bool,
                    firewall: bool = True, state: dict | None = None) -> bool:
     """Write service definitions; return True if any changed."""
@@ -383,7 +403,7 @@ def _bridge_watch(start: float):
 
 
 def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: str,
-                bridge_lines: list) -> bool:
+                bridge_lines: list, defer_publish: bool = False) -> bool:
     """Render, write and verify the instance's torrc; True if it changed."""
     pow_mode = settings.pow_mode
     if pow_mode == "yes" and not tor.has_pow(tor_bin):
@@ -393,7 +413,8 @@ def write_torrc(settings: Settings, services: Services, state: dict, tor_bin: st
                              settings.max_streams,
                              "stdout" if services.kind == "systemd" else "syslog",
                              bridges.torrc_lines(bridge_lines),
-                             backend=settings.backend_target)
+                             backend=settings.backend_target,
+                             defer_publish=defer_publish)
     changed = write_file(TORRC_PATH, torrc, 0o640, "root", TOR_USER)
     tor.verify_torrc(tor_bin, TORRC_PATH)
     return changed
@@ -773,7 +794,8 @@ def install(args) -> int:
                                            " (previous key backed up to %s)" % backup if backup else ""))
     generated = _apply_client_auth_args(args)
     bridge_lines = resolve_bridges(settings, pk, state)
-    torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines)
+    defer_publish = _schedule_publication(settings, state)
+    torrc_changed = write_torrc(settings, services, state, tor_bin, bridge_lines, defer_publish)
     mode = tor.access_mode()
     if tor.list_clients():
         tor.set_access_mode("private")
@@ -825,41 +847,61 @@ def install(args) -> int:
     services.enable(tor_unit)
     restart = torrc_changed or units_changed or generated is not None or bool(args.client_auth) \
         or identity_changed or not services.is_active(tor_unit)
-    rounds = BRIDGE_ROUNDS if bridge_lines else 1
-    for attempt in range(1, rounds + 1):
+    if defer_publish:
         if restart:
-            info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
+            info("starting tor with the network switched off (nothing is published yet)")
             try:
                 services.restart(tor_unit)
             except Fatal as exc:
                 raise Fatal("tor did not start: %s%s" % (exc, _tor_failure_detail(services)))
-        start = time.monotonic()
-        deadline = start + 600
-        try:
-            with _wait_control(start + 60, services) as ctl:
-                address = _wait_address(deadline)
-                if restart:
-                    watch = _bridge_watch(start) if bridge_lines else _report_bootstrap
-                    if not ctl.wait_for_upload(address, deadline, watch):
-                        raise Fatal("tor did not publish the onion service within 10 minutes "
-                                    "(check: journalctl -u onionlab-tor)")
-                elif not ctl.has_descriptor(address):
-                    raise Fatal("tor is running but has no onion service descriptor")
-            host.check_tor_confined()
-            break
-        except _BridgesStalled as exc:
-            mark_bridges_bad(state, bridge_lines)
-            save_state(state)
-            if attempt == rounds or settings.bridges_mode != "auto":
-                raise Fatal("tor could not bootstrap through the bridges (%s); %s" % (
-                    exc, "tried %d sets" % rounds if settings.bridges_mode == "auto"
-                    else "add other bridge lines to [tor] bridge_lines, or use bridges = auto"))
-            warn("bridges too slow or blocked (bootstrap %s); trying another set" % exc)
-            bridge_lines = resolve_bridges(settings, pk, state, refresh=True)
-            write_torrc(settings, services, state, tor_bin, bridge_lines)
-            save_state(state)
-            restart = True
-    ok("onion service published: %s" % address)
+        address = _wait_address(time.monotonic() + 120)
+        host.check_tor_confined()
+        save_state(state)
+        due = state.get("publish_at", 0)
+        ok("onion address reserved: %s (NOT published yet)" % address)
+        info("goes live %s, %s from now; until then this server makes no Tor connection at "
+             "all" % (time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(due)),
+                      _human_delay(due - time.time())))
+        info("log out when you are done: the longer your session and the go-live are apart, "
+             "the less they can be matched up")
+        info("to go live sooner: %s publish" % CLI_PATH)
+    if not defer_publish:
+        rounds = BRIDGE_ROUNDS if bridge_lines else 1
+        for attempt in range(1, rounds + 1):
+            if restart:
+                info("starting tor (first start downloads the network consensus; usually < 2 minutes)")
+                try:
+                    services.restart(tor_unit)
+                except Fatal as exc:
+                    raise Fatal("tor did not start: %s%s" % (exc, _tor_failure_detail(services)))
+            start = time.monotonic()
+            deadline = start + 600
+            try:
+                with _wait_control(start + 60, services) as ctl:
+                    address = _wait_address(deadline)
+                    if restart:
+                        watch = _bridge_watch(start) if bridge_lines else _report_bootstrap
+                        if not ctl.wait_for_upload(address, deadline, watch):
+                            raise Fatal("tor did not publish the onion service within 10 minutes "
+                                        "(check: journalctl -u onionlab-tor)")
+                    elif not ctl.has_descriptor(address):
+                        raise Fatal("tor is running but has no onion service descriptor")
+                host.check_tor_confined()
+                break
+            except _BridgesStalled as exc:
+                mark_bridges_bad(state, bridge_lines)
+                save_state(state)
+                if attempt == rounds or settings.bridges_mode != "auto":
+                    raise Fatal("tor could not bootstrap through the bridges (%s); %s" % (
+                        exc, "tried %d sets" % rounds if settings.bridges_mode == "auto"
+                        else "add other bridge lines to [tor] bridge_lines, or use bridges = auto"))
+                warn("bridges too slow or blocked (bootstrap %s); trying another set" % exc)
+                bridge_lines = resolve_bridges(settings, pk, state, refresh=True)
+                write_torrc(settings, services, state, tor_bin, bridge_lines)
+                save_state(state)
+                restart = True
+        ok("onion service published: %s" % address)
+        state["published"] = True
 
     # ---- app (only when onionlab's own app is the backend)
     app_unit = UNIT_APP if services.kind == "systemd" else OPENRC_APP
@@ -912,8 +954,18 @@ def install(args) -> int:
     state.update({"install_complete": True, "version": __version__,
                   "init": services.kind, "family": distro.family})
     save_state(state)
-    _print_summary(address, generated, args.quiet)
+    _print_summary(address, generated, args.quiet, published=not defer_publish)
     return 0
+
+
+def _human_delay(seconds: float) -> str:
+    seconds = max(int(seconds), 0)
+    if seconds < 3600:
+        return "%d min" % max(seconds // 60, 1)
+    hours, minutes = divmod(seconds // 60, 60)
+    if hours < 48:
+        return "%dh %02dm" % (hours, minutes)
+    return "%dd %dh" % divmod(hours, 24)
 
 
 def _apply_cli_overrides(settings: Settings, args) -> None:
@@ -1011,7 +1063,7 @@ def _ensure_openrc_cron(services: Services, state: dict) -> None:
         state["enabled_crond"] = True
 
 
-def _print_summary(address: str, generated, quiet: bool) -> None:
+def _print_summary(address: str, generated, quiet: bool, published: bool = True) -> None:
     if quiet:
         print("http://%s" % address)
         if generated:
@@ -1020,7 +1072,9 @@ def _print_summary(address: str, generated, quiet: bool) -> None:
     print()
     print("onionlab %s is running." % __version__)
     print()
-    print("  Onion address : http://%s" % address)
+    print("  Onion address : http://%s%s" % (address, "" if published else "   (not published yet)"))
+    if not published:
+        print("  Goes live     : sudo %s status  (or %s publish to go live now)" % (SLUG, SLUG))
     print("  Status        : sudo %s status" % SLUG)
     print("  Client auth   : sudo %s client-auth --help" % SLUG)
     print("  Uninstall     : sudo %s uninstall" % SLUG)

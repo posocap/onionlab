@@ -18,8 +18,9 @@ import subprocess
 import tempfile
 import threading
 
-from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, TOR_DATA_DIR,
-                     TOR_USER, Fatal, chown_tree, ensure_dir, gid, run, uid, which, write_file)
+from .common import (APP_SOCKET, CLIENTS_DIR, CONTROL_SOCKET, COOKIE_PATH, HS_DIR, TORRC_PATH,
+                     TOR_DATA_DIR, TOR_USER, Fatal, chown_tree, ensure_dir, gid, run, uid, which,
+                     write_file)
 
 MIN_TOR = (0, 4, 8)          # PoW defenses, vanguards-lite, current HS v3 code
 CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -72,8 +73,14 @@ def has_systemd_notify(binary: str | None = None) -> bool:
     return "libsystemd" in out
 
 
+DEFER_LINE = "DisableNetwork 1"
+DEFER_COMMENT = ("# Publication is deferred (see [tor] publish_delay): this tor makes no "
+                 "network\n# connection at all until the service goes live.")
+
+
 def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
-                 log_target: str, extra_lines=(), backend: str | None = None) -> str:
+                 log_target: str, extra_lines=(), backend: str | None = None,
+                 defer_publish: bool = False) -> str:
     lines = [
         "# Generated automatically. Do not edit: change the config and re-run install.sh.",
         "# This instance only hosts the onion service; it carries no client traffic.",
@@ -86,6 +93,12 @@ def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
         "SafeLogging 1",
         "AvoidDiskWrites 1",
         "",
+    ]
+    if defer_publish:
+        # tor still creates the service key and its address, but contacts
+        # nothing: no guard, no directory, no descriptor upload.
+        lines += [DEFER_COMMENT, DEFER_LINE, ""]
+    lines += [
         "HiddenServiceDir %s" % HS_DIR,
         # A Unix socket only tor may open: no TCP port for local users to reach.
         "HiddenServicePort 80 %s" % (backend or ("unix:" + APP_SOCKET)),
@@ -105,6 +118,32 @@ def render_torrc(proxy_protocol: bool, pow_enabled: bool, max_streams: int,
         lines.append("HiddenServiceExportCircuitID haproxy")
     lines.extend(extra_lines)
     return "\n".join(lines) + "\n"
+
+
+def publication_deferred(path: str = TORRC_PATH) -> bool:
+    """True while the installed torrc holds the service back from the network."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return any(line.strip() == DEFER_LINE for line in fh)
+    except OSError:
+        return False
+
+
+def allow_network(path: str = TORRC_PATH) -> bool:
+    """Take the deferral out of the installed torrc. True if it changed."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    keep = [l for l in text.splitlines()
+            if l.strip() != DEFER_LINE and l.strip() not in DEFER_COMMENT.splitlines()]
+    while keep and not keep[-1].strip():
+        keep.pop()
+    new = "\n".join(keep) + "\n"
+    if new == text:
+        return False
+    return write_file(path, new, 0o640, "root", TOR_USER)
 
 
 def verify_torrc(binary: str, torrc_path: str) -> None:
