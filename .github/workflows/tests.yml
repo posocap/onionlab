@@ -1,0 +1,47 @@
+name: tests
+
+# The suite needs no network, no root and no Tor: it is all unit tests.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest python a supported distribution ships.
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests/unit -v
+      - name: Everything compiles
+        run: python3 -m compileall -q admin app tests wizard.py bundle.py vanity.py
+
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Shell scripts
+        # Warnings and above: the scripts deliberately word-split
+        # $EXTRA_INSTALL_ARGS and the like, which shellcheck notes as info.
+        run: shellcheck --severity=warning install.sh tests/integration/*.sh
+
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The shipped configuration is valid
+        run: python3 wizard.py check

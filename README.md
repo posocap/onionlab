@@ -98,8 +98,15 @@ python3 wizard.py        # choose the site, captcha, accounts, hardening; build 
 sudo ./install.sh
 ```
 
-Requirements: a fresh VPS running Debian 13 / Ubuntu 24.04 / Fedora (best on a
-real VM, not a container plan), with SSH key login already working.
+Requirements: a fresh VPS running Debian 13 / Ubuntu 24.04 / Fedora 42+
+(best on a real VM, not a container plan), with SSH key login already working.
+A newer system is worth choosing: the app's network sandbox needs
+`systemd` with cgroup v2 and BPF support (Linux 5.7+, and in practice a
+distribution kernel built with `CONFIG_CGROUP_BPF`; `status` says plainly when
+it is not enforced, and the firewall's egress allow-list covers that case), and
+Fedora 42+ also brings a tor built against an OpenSSL with post-quantum relay
+TLS. onionlab installs and reports honestly on older systems; it just protects
+you less.
 
 ## Responsible use
 

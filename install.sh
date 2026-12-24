@@ -82,6 +82,7 @@ verify_bundle() {
     for pat in "$@"; do
       pat=${pat%%@*}
       case "$pat" in '!'*) continue ;; esac
+      # shellcheck disable=SC2254  # sshd patterns are globs; match them as globs
       case "$n" in $pat) return 0 ;; esac
     done
     return 1
@@ -89,10 +90,12 @@ verify_bundle() {
   pallow() {
     n=$1; shift
     for pat in "$@"; do
+      # shellcheck disable=SC2254  # sshd patterns are globs; match them as globs
       case "$pat" in '!'*) case "$n" in ${pat#!}) return 1 ;; esac ;; esac
     done
     for pat in "$@"; do
       case "$pat" in *@*|'!'*) continue ;; esac
+      # shellcheck disable=SC2254  # sshd patterns are globs; match them as globs
       case "$n" in $pat) return 0 ;; esac
     done
     return 1

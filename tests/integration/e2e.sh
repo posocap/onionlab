@@ -109,6 +109,42 @@ done
 grep -q '^Storage=volatile' /etc/systemd/journald.conf.d/zz-onionlab.conf || fail "journal not volatile"
 pass "no core dumps; TCP timestamps off; logs in memory only"
 
+step "name resolution matches [host] dns"
+# LLMNR and multicast DNS are off wherever systemd-resolved runs; the DNS mode
+# itself can only be applied where it runs at all, and must be reported, never
+# silently skipped, where it does not.
+RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/zz-onionlab.conf
+if systemctl is-active --quiet systemd-resolved; then
+  grep -q '^LLMNR=no' "$RESOLVED_DROPIN" || fail "LLMNR not switched off"
+  grep -q '^MulticastDNS=no' "$RESOLVED_DROPIN" || fail "multicast DNS not switched off"
+  if grep -q '^DNSOverTLS=yes' "$RESOLVED_DROPIN"; then
+    grep -q '^FallbackDNS=$' "$RESOLVED_DROPIN" || fail "a cleartext fallback resolver remains"
+    grep -qE '^DNS=([0-9a-fA-F.:]+#[A-Za-z0-9.-]+ ?)+$' "$RESOLVED_DROPIN" \
+      || fail "DNS over TLS without a certificate name to verify"
+    pass "name resolution: DNS over TLS, certificate names pinned, no fallback"
+  else
+    # Encryption was asked for and could not be reached: it must say so.
+    onionlab status 2>&1 | grep -q 'cleartext' || fail "cleartext DNS not reported"
+    pass "DNS over TLS unavailable here, and status says so"
+  fi
+else
+  [ ! -e "$RESOLVED_DROPIN" ] || fail "resolved drop-in written without systemd-resolved"
+  onionlab status 2>&1 | grep -q 'name resolution is in cleartext' \
+    || fail "no systemd-resolved, and status does not say DNS stays in cleartext"
+  pass "no systemd-resolved here, and status says DNS stays in cleartext"
+fi
+
+step "pre-install system logs are gone"
+# [host] old_logs = purge is the default; nothing of the journal from before
+# the install may survive it.
+if [ -d /var/log/journal ] && [ -n "$(ls -A /var/log/journal 2>/dev/null)" ]; then
+  onionlab status 2>&1 | grep -q 'pre-install system logs' \
+    || fail "logs left on disk and status does not mention them"
+  pass "logs remain on disk, and status reports them"
+else
+  pass "no pre-install journal left on disk"
+fi
+
 step "watchdog and update units run under their own sandbox"
 systemctl start onionlab-watchdog.service || { journalctl -u onionlab-watchdog -n 20 --no-pager; fail "watchdog unit"; }
 pass "watchdog unit ran clean"
